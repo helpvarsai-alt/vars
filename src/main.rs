@@ -1,5 +1,7 @@
 use std::ffi::OsString;
+use std::fs;
 use std::path::PathBuf;
+use std::io::Read;
 use std::process::exit;
 
 use vars::state::State;
@@ -42,6 +44,10 @@ fn run(args: &[OsString]) -> Result<i32> {
             no_extra_args("init", rest)?;
             cmd_init()
         }
+        "snapshot" => cmd_snapshot(rest),
+        "hook" => cmd_hook(rest),
+        "install-hooks" => cmd_install_hooks(rest),
+        "uninstall-hooks" => cmd_uninstall_hooks(rest),
         "watch" => cmd_watch(rest),
         "snapshots" => {
             no_extra_args("snapshots", rest)?;
@@ -353,6 +359,107 @@ fn cmd_scrub(args: &[OsString]) -> Result<i32> {
 fn cmd_status() -> Result<i32> {
     let state = State::discover(&cwd())?;
     vars::status::run(&state)?;
+    Ok(0)
+}
+
+fn cmd_snapshot(args: &[OsString]) -> Result<i32> {
+    let mut reason = "manual".to_string();
+    for arg in args {
+        let text = arg.to_string_lossy().to_string();
+        if text.starts_with('-') {
+            return err(format!("unknown option '{text}'"));
+        }
+        reason = text;
+    }
+    let state = State::discover(&cwd())?;
+    let m = vars::snapshot::create(&state, &reason)?;
+    println!("vars snapshot: {} ({} files)", m.id, m.files);
+    Ok(0)
+}
+
+fn cmd_hook(args: &[OsString]) -> Result<i32> {
+    let sub = args.first().map(|a| a.to_string_lossy().to_string());
+    let Some(sub) = sub else {
+        return err("hook needs a subcommand: pre-tool-use or post-tool-use");
+    };
+    let state = match State::discover(&cwd()) {
+        Ok(s) => s,
+        Err(_) => return Ok(0),
+    };
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut buf);
+    match sub.as_str() {
+        "pre-tool-use" => {
+            // Snapshot before any edit-like tool runs. Keep it cheap: only
+            // when the tool looks like it can change files.
+            let risky = buf.contains("Write")
+                || buf.contains("Edit")
+                || buf.contains("Bash")
+                || buf.contains("MultiEdit");
+            if risky {
+                let _ = vars::snapshot::create(&state, "hook-pre");
+            }
+        }
+        "post-tool-use" => {
+            let _ = vars::snapshot::create(&state, "hook-post");
+        }
+        _ => return err(format!("unknown hook '{sub}'")),
+    }
+    Ok(0)
+}
+
+fn cmd_install_hooks(args: &[OsString]) -> Result<i32> {
+    let target = args.first().map(|a| a.to_string_lossy().to_string());
+    if target.as_deref() == Some("codex") {
+        println!("Codex has no stable hook file yet. Run these manually or in your wrapper:");
+        println!("  vars snapshot before-risky-step");
+        println!("  vars hook post-tool-use < tool-output.json");
+        println!("Or set VARS_AUTO_SNAPSHOT=1 in the environment for tools with no hooks.");
+        return Ok(0);
+    }
+    let dir = cwd().join(".claude");
+    let path = dir.join("settings.json");
+    let backup = dir.join("settings.json.vars-backup");
+    fs::create_dir_all(&dir).map_err(vars::Error::Io)?;
+    let config = r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|Bash",
+        "hooks": [{ "type": "command", "command": "vars hook pre-tool-use" }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|Bash",
+        "hooks": [{ "type": "command", "command": "vars hook post-tool-use" }]
+      }
+    ]
+  }
+}
+"#;
+    if path.exists() && !backup.exists() {
+        let _ = fs::copy(&path, &backup);
+    }
+    fs::write(&path, config).map_err(vars::Error::Io)?;
+    println!("vars install-hooks: wrote {}", path.display());
+    println!("vars install-hooks: backup at {}", backup.display());
+    Ok(0)
+}
+
+fn cmd_uninstall_hooks(_args: &[OsString]) -> Result<i32> {
+    let dir = cwd().join(".claude");
+    let path = dir.join("settings.json");
+    let backup = dir.join("settings.json.vars-backup");
+    if backup.exists() {
+        fs::rename(&backup, &path).map_err(vars::Error::Io)?;
+        println!("vars uninstall-hooks: restored {}", path.display());
+    } else if path.exists() {
+        fs::remove_file(&path).map_err(vars::Error::Io)?;
+        println!("vars uninstall-hooks: removed {}", path.display());
+    } else {
+        println!("vars uninstall-hooks: nothing to do");
+    }
     Ok(0)
 }
 
