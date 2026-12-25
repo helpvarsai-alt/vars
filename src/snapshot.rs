@@ -57,7 +57,18 @@ fn top_level_skip(rel: &[u8]) -> bool {
 /// whole file in memory. Skips secrets and build output and reports them.
 pub fn create(state: &State, reason: &str) -> Result<Manifest> {
     state.ensure_dirs()?;
+    // One snapshot writer at a time. This also makes id selection race free.
+    let _lock = crate::lock::RepoLock::acquire_wait(state)?;
     let cfg = &state.config;
+    // Prune before writing, so an old snapshot cannot fill the disk first.
+    let ids = state.snapshot_ids()?;
+    let latest = ids.last().cloned();
+    prune_to(
+        &state.snapshots_dir(),
+        latest.as_deref(),
+        cfg.warn_total_bytes,
+        &ids,
+    )?;
     let now = util::now_unix();
     let id = unique_id(&state.snapshots_dir(), now, reason);
     let partial = state.tmp_dir().join(format!("{id}.partial"));
@@ -67,147 +78,164 @@ pub fn create(state: &State, reason: &str) -> Result<Manifest> {
     let mut m = Manifest::new(&id, reason, now, &state.root);
     let mut stack: Vec<Vec<u8>> = vec![Vec::new()];
     let mut cap_reached = false;
-
-    while let Some(rel_dir) = stack.pop() {
-        let abs_dir = if rel_dir.is_empty() {
-            state.root.clone()
-        } else {
-            state.path_for(&rel_dir)
-        };
-        let read = match fs::read_dir(&abs_dir) {
-            Ok(r) => r,
-            Err(e) => {
-                m.skipped.push(Skipped {
-                    rel: rel_dir,
-                    reason: format!("unreadable dir: {}", e.kind()),
-                });
-                continue;
-            }
-        };
-        for dent in read.flatten() {
-            let name = dent.file_name();
-            let name_bytes = util::path_bytes(Path::new(&name));
-            let rel = if rel_dir.is_empty() {
-                name_bytes.clone()
+    let build = (|| -> Result<()> {
+        while let Some(rel_dir) = stack.pop() {
+            let abs_dir = if rel_dir.is_empty() {
+                state.root.clone()
             } else {
-                let mut r = rel_dir.clone();
-                r.push(b'/');
-                r.extend_from_slice(&name_bytes);
-                r
+                state.path_for(&rel_dir)
             };
-            if top_level_skip(&rel) {
-                continue;
-            }
-            let rel_str = String::from_utf8_lossy(&rel).to_string();
-            let name_str = name.to_string_lossy().to_string();
-            let file_type = match dent.file_type() {
-                Ok(t) => t,
-                Err(_) => continue,
+            let read = match fs::read_dir(&abs_dir) {
+                Ok(r) => r,
+                Err(e) => {
+                    m.skipped.push(Skipped {
+                        rel: rel_dir,
+                        reason: format!("unreadable dir: {}", e.kind()),
+                    });
+                    continue;
+                }
             };
-            if file_type.is_symlink() {
-                m.skipped.push(Skipped {
-                    rel,
-                    reason: "symlink (not followed)".to_string(),
-                });
-                continue;
-            }
-            if file_type.is_dir() {
+            for dent in read.flatten() {
+                let name = dent.file_name();
+                let name_bytes = util::path_bytes(Path::new(&name));
+                let rel = if rel_dir.is_empty() {
+                    name_bytes.clone()
+                } else {
+                    let mut r = rel_dir.clone();
+                    r.push(b'/');
+                    r.extend_from_slice(&name_bytes);
+                    r
+                };
+                if top_level_skip(&rel) {
+                    continue;
+                }
+                let rel_str = String::from_utf8_lossy(&rel).to_string();
+                let name_str = name.to_string_lossy().to_string();
+                let file_type = match dent.file_type() {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
+                if file_type.is_symlink() {
+                    m.skipped.push(Skipped {
+                        rel,
+                        reason: "symlink (not followed)".to_string(),
+                    });
+                    continue;
+                }
+                if file_type.is_dir() {
+                    if cfg.is_secret(&rel_str, &name_str) {
+                        m.skipped.push(Skipped {
+                            rel,
+                            reason: "secret".to_string(),
+                        });
+                    } else if cfg.is_ignored(&rel_str, &name_str) {
+                        m.skipped.push(Skipped {
+                            rel,
+                            reason: "ignored build output".to_string(),
+                        });
+                    } else {
+                        stack.push(rel);
+                    }
+                    continue;
+                }
+                if !file_type.is_file() {
+                    m.skipped.push(Skipped {
+                        rel,
+                        reason: "not a regular file".to_string(),
+                    });
+                    continue;
+                }
                 if cfg.is_secret(&rel_str, &name_str) {
                     m.skipped.push(Skipped {
                         rel,
                         reason: "secret".to_string(),
                     });
-                } else if cfg.is_ignored(&rel_str, &name_str) {
+                    continue;
+                }
+                if cfg.is_ignored(&rel_str, &name_str) {
                     m.skipped.push(Skipped {
                         rel,
                         reason: "ignored build output".to_string(),
                     });
-                } else {
-                    stack.push(rel);
+                    continue;
                 }
-                continue;
-            }
-            if !file_type.is_file() {
-                m.skipped.push(Skipped {
-                    rel,
-                    reason: "not a regular file".to_string(),
-                });
-                continue;
-            }
-            if cfg.is_secret(&rel_str, &name_str) {
-                m.skipped.push(Skipped {
-                    rel,
-                    reason: "secret".to_string(),
-                });
-                continue;
-            }
-            if cfg.is_ignored(&rel_str, &name_str) {
-                m.skipped.push(Skipped {
-                    rel,
-                    reason: "ignored build output".to_string(),
-                });
-                continue;
-            }
-            let meta = match dent.metadata() {
-                Ok(m) => m,
-                Err(_) => {
+                let meta = match dent.metadata() {
+                    Ok(m) => m,
+                    Err(_) => {
+                        m.skipped.push(Skipped {
+                            rel,
+                            reason: "metadata error".to_string(),
+                        });
+                        continue;
+                    }
+                };
+                if cfg.max_file_bytes > 0 && meta.len() > cfg.max_file_bytes {
                     m.skipped.push(Skipped {
                         rel,
-                        reason: "metadata error".to_string(),
+                        reason: format!("over max file size ({})", util::human_bytes(meta.len())),
                     });
                     continue;
                 }
-            };
-            if cfg.max_file_bytes > 0 && meta.len() > cfg.max_file_bytes {
-                m.skipped.push(Skipped {
-                    rel,
-                    reason: format!("over max file size ({})", util::human_bytes(meta.len())),
-                });
-                continue;
-            }
-            if cfg.warn_total_bytes > 0 && m.bytes + meta.len() > cfg.warn_total_bytes {
-                cap_reached = true;
-                m.skipped.push(Skipped {
-                    rel,
-                    reason: "snapshot total cap".to_string(),
-                });
-                continue;
-            }
-            let dst = partial.join("files").join(util::bytes_to_path(&rel));
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            match util::copy_and_hash(&state.path_for(&rel), &dst) {
-                Ok((sha, size)) => {
-                    m.bytes += size;
-                    m.files += 1;
-                    m.entries.push(Entry {
-                        rel,
-                        sha256: sha,
-                        size,
-                        mode: mode_of(&meta),
-                    });
-                }
-                Err(e) => {
+                if cfg.warn_total_bytes > 0 && m.bytes + meta.len() > cfg.warn_total_bytes {
+                    cap_reached = true;
                     m.skipped.push(Skipped {
                         rel,
-                        reason: format!("read error: {}", e.kind()),
+                        reason: "snapshot total cap".to_string(),
                     });
+                    continue;
+                }
+                let dst = partial.join("files").join(util::bytes_to_path(&rel));
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                match util::copy_and_hash(&state.path_for(&rel), &dst) {
+                    Ok((sha, size)) => {
+                        m.bytes += size;
+                        m.files += 1;
+                        m.entries.push(Entry {
+                            rel,
+                            sha256: sha,
+                            size,
+                            mode: mode_of(&meta),
+                        });
+                    }
+                    Err(e) => {
+                        m.skipped.push(Skipped {
+                            rel,
+                            reason: format!("copy error: {}", e.kind()),
+                        });
+                    }
                 }
             }
         }
+        Ok(())
+    })();
+
+    if let Err(e) = build {
+        let _ = fs::remove_dir_all(&partial);
+        return Err(e);
     }
 
     m.entries.sort_by(|a, b| a.rel.cmp(&b.rel));
-    m.write(&partial)?;
+    if let Err(e) = m.write(&partial) {
+        let _ = fs::remove_dir_all(&partial);
+        return Err(e);
+    }
     let final_dir = state.snapshots_dir().join(&id);
     if final_dir.exists() {
+        let _ = fs::remove_dir_all(&partial);
         return err(format!(
             "snapshot folder already exists: {}",
             final_dir.display()
         ));
     }
-    fs::rename(&partial, &final_dir)?;
+    if let Err(e) = fs::rename(&partial, &final_dir) {
+        let _ = fs::remove_dir_all(&partial);
+        return Err(Error::Msg(format!(
+            "cannot finish snapshot {}: {e}",
+            final_dir.display()
+        )));
+    }
 
     if cap_reached {
         eprintln!(
@@ -300,13 +328,28 @@ pub fn tree_signature(state: &State) -> Result<(String, u64, u64)> {
     Ok((hash::hex(&hasher.finish()), files, bytes))
 }
 
+#[derive(Debug)]
+pub struct SnapshotList {
+    pub infos: Vec<SnapshotInfo>,
+    /// Snapshot folders that exist but cannot be read, with the reason.
+    pub errors: Vec<(String, String)>,
+}
+
 /// Newest first, with change counts against the next older snapshot.
 pub fn list(state: &State) -> Result<Vec<SnapshotInfo>> {
+    Ok(list_with_errors(state)?.infos)
+}
+
+/// Like `list`, but also returns the folders that could not be read, so the
+/// user sees a corrupt snapshot instead of silence.
+pub fn list_with_errors(state: &State) -> Result<SnapshotList> {
     let ids = state.snapshot_ids()?;
     let mut manifests = Vec::new();
+    let mut errors = Vec::new();
     for id in &ids {
-        if let Ok(m) = Manifest::load(&state.snapshots_dir().join(id)) {
-            manifests.push(m);
+        match Manifest::load(&state.snapshots_dir().join(id)) {
+            Ok(m) => manifests.push(m),
+            Err(e) => errors.push((id.clone(), e.to_string())),
         }
     }
     let mut infos = Vec::new();
@@ -330,7 +373,7 @@ pub fn list(state: &State) -> Result<Vec<SnapshotInfo>> {
             skipped_secrets: m.skipped.iter().filter(|s| s.reason == "secret").count() as u64,
         });
     }
-    Ok(infos)
+    Ok(SnapshotList { infos, errors })
 }
 
 /// Compare an older manifest to a newer one: (added, modified, removed).
@@ -355,6 +398,7 @@ pub fn compare(old: &Manifest, new: &Manifest) -> (u64, u64, u64) {
 /// Delete the oldest snapshots until the snapshot folder is at or under the
 /// configured total. `keep` is never deleted.
 pub fn prune(state: &State, keep: Option<&str>) -> Result<Vec<String>> {
+    let _lock = crate::lock::RepoLock::acquire_wait(state)?;
     prune_to(
         &state.snapshots_dir(),
         keep,
@@ -569,6 +613,132 @@ mod tests {
             .find(|e| e.rel == b"script.sh")
             .expect("script.sh in snapshot");
         assert_eq!(entry.mode, 0o750);
+        fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(test)]
+mod harden_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn setup(tag: &str) -> (std::path::PathBuf, State) {
+        let root = std::env::temp_dir().join(format!(
+            "vars-snap-harden-{tag}-{}-{}",
+            std::process::id(),
+            util::now_unix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dir = root.join(".vars");
+        for sub in ["snapshots", "runs", "backups", "tmp"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let st = State {
+            root: root.clone(),
+            dir,
+            config: crate::config::Config::default(),
+        };
+        (root, st)
+    }
+
+    #[test]
+    fn corrupt_manifest_is_reported_not_hidden() {
+        let (root, st) = setup("corrupt");
+        fs::write(root.join("a.txt"), "a").unwrap();
+        let m = create(&st, "test").unwrap();
+        fs::write(
+            st.snapshots_dir()
+                .join(&m.id)
+                .join(crate::manifest::MANIFEST_NAME),
+            "garbage\n",
+        )
+        .unwrap();
+        let loaded = list_with_errors(&st).unwrap();
+        assert!(loaded.infos.is_empty());
+        assert_eq!(loaded.errors.len(), 1);
+        assert_eq!(loaded.errors[0].0, m.id);
+        assert!(list(&st).unwrap().is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn failed_snapshot_removes_the_partial_folder() {
+        let (root, st) = setup("partial");
+        fs::write(root.join("a.txt"), "a").unwrap();
+        let snaps = st.snapshots_dir();
+        let mut perms = fs::metadata(&snaps).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&snaps, perms).unwrap();
+        let result = create(&st, "test");
+        let mut perms = fs::metadata(&snaps).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&snaps, perms).unwrap();
+        match result {
+            Ok(_) => eprintln!("skipped: snapshots folder cannot be made read-only here"),
+            Err(_) => {
+                let leftovers = fs::read_dir(st.tmp_dir()).unwrap().count();
+                assert_eq!(leftovers, 0, "partial snapshot folder was left behind");
+            }
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(test)]
+mod prune_order_tests {
+    use super::*;
+
+    #[test]
+    fn over_limit_history_is_pruned_before_writing() {
+        // Space is freed before the new snapshot bytes are written. If the new
+        // snapshot then fails, old snapshots are gone: that is the trade-off.
+        let root = std::env::temp_dir().join(format!(
+            "vars-prune-order-{}-{}",
+            std::process::id(),
+            util::now_unix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dir = root.join(".vars");
+        for sub in ["snapshots", "runs", "backups", "tmp"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let mut st = State {
+            root: root.clone(),
+            dir,
+            config: crate::config::Config::default(),
+        };
+        fs::write(root.join("a.txt"), "a").unwrap();
+        let first = create(&st, "first").unwrap();
+        fs::write(root.join("a.txt"), "b").unwrap();
+        let second = create(&st, "second").unwrap();
+
+        // Over the limit, keep the latest, then make the copy step fail.
+        st.config.warn_total_bytes = 1;
+        let snaps = st.snapshots_dir();
+        let tmp = st.tmp_dir();
+        let mut perms = fs::metadata(&tmp).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o555);
+        fs::set_permissions(&tmp, perms).unwrap();
+        let failed = create(&st, "third");
+        let mut perms = fs::metadata(&tmp).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp, perms).unwrap();
+        if failed.is_ok() {
+            eprintln!("skipped: tmp folder cannot be made read-only here");
+            fs::remove_dir_all(&root).ok();
+            return;
+        }
+        assert!(
+            !snaps.join(&first.id).exists(),
+            "old snapshots were not pruned before the write"
+        );
+        assert!(
+            snaps.join(&second.id).exists(),
+            "the latest snapshot must be kept"
+        );
         fs::remove_dir_all(&root).ok();
     }
 }
