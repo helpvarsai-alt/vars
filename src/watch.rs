@@ -6,8 +6,8 @@ use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::manifest::Manifest;
@@ -653,7 +653,14 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
             }
         }
         let token_seen = tokens_shared.lock().ok().and_then(|g| *g);
-        if let Some(hit) = cap_check(spend_seen, spec.cap_dollars, token_seen, spec.cap_tokens, elapsed, spec.cap_secs) {
+        if let Some(hit) = cap_check(
+            spend_seen,
+            spec.cap_dollars,
+            token_seen,
+            spec.cap_tokens,
+            elapsed,
+            spec.cap_secs,
+        ) {
             cap_hit = Some(hit);
             match hit {
                 CapHit::Spend(s) => println!(
@@ -820,7 +827,8 @@ fn parse_agent_line(
             let input = extract_json_number(line, "input_tokens").unwrap_or(0.0) as u64;
             let cached = extract_json_number(line, "cached_input_tokens").unwrap_or(0.0) as u64;
             let output = extract_json_number(line, "output_tokens").unwrap_or(0.0) as u64;
-            let reasoning = extract_json_number(line, "reasoning_output_tokens").unwrap_or(0.0) as u64;
+            let reasoning =
+                extract_json_number(line, "reasoning_output_tokens").unwrap_or(0.0) as u64;
             if input + output + cached + reasoning > 0 {
                 set_tokens(tokens, input + cached + output + reasoning);
             }

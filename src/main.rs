@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::exit;
 
 use vars::state::State;

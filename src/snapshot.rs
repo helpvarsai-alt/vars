@@ -73,10 +73,17 @@ pub fn create(state: &State, reason: &str) -> Result<Manifest> {
     let previous_manifest = latest
         .as_ref()
         .and_then(|id| crate::manifest::Manifest::load(&state.snapshots_dir().join(id)).ok());
-    let previous_index: std::collections::HashMap<Vec<u8>, crate::manifest::Entry> = previous_manifest
-        .as_ref()
-        .map(|m| m.entries.iter().cloned().map(|e| (e.rel.clone(), e)).collect())
-        .unwrap_or_default();
+    let previous_index: std::collections::HashMap<Vec<u8>, crate::manifest::Entry> =
+        previous_manifest
+            .as_ref()
+            .map(|m| {
+                m.entries
+                    .iter()
+                    .cloned()
+                    .map(|e| (e.rel.clone(), e))
+                    .collect()
+            })
+            .unwrap_or_default();
     let previous_dir = latest.as_ref().map(|id| state.snapshots_dir().join(id));
     let now = util::now_unix();
     let id = unique_id(&state.snapshots_dir(), now, reason);
@@ -207,25 +214,25 @@ pub fn create(state: &State, reason: &str) -> Result<Manifest> {
                 if mtime != 0 {
                     if let Some(pe) = previous_index.get(&rel) {
                         if pe.size == meta.len() && pe.mtime == mtime {
-                                let prev_blob = previous_dir
-                                    .as_ref()
-                                    .unwrap()
-                                    .join("files")
-                                    .join(util::bytes_to_path(&rel));
-                                if fs::hard_link(&prev_blob, &dst).is_ok() {
-                                    m.bytes += pe.size;
-                                    m.files += 1;
-                                    m.entries.push(Entry {
-                                        rel,
-                                        sha256: pe.sha256.clone(),
-                                        size: pe.size,
-                                        mode: mode_of(&meta),
-                                        mtime,
-                                    });
-                                    continue;
-                                }
+                            let prev_blob = previous_dir
+                                .as_ref()
+                                .unwrap()
+                                .join("files")
+                                .join(util::bytes_to_path(&rel));
+                            if fs::hard_link(&prev_blob, &dst).is_ok() {
+                                m.bytes += pe.size;
+                                m.files += 1;
+                                m.entries.push(Entry {
+                                    rel,
+                                    sha256: pe.sha256.clone(),
+                                    size: pe.size,
+                                    mode: mode_of(&meta),
+                                    mtime,
+                                });
+                                continue;
                             }
                         }
+                    }
                 }
                 match util::copy_and_hash(&state.path_for(&rel), &dst) {
                     Ok((sha, size)) => {
