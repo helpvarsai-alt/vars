@@ -51,6 +51,13 @@ fn path_from_bytes(rel: &[u8]) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(rel))
 }
 
+/// `.vars/` and `.git/` hold state and git metadata. A restore must never
+/// write into them, even when a snapshot manifest names them.
+pub fn is_protected(rel: &[u8]) -> bool {
+    let first = rel.split(|b| *b == b'/').next().unwrap_or(rel);
+    first == b".vars" || first == b".git"
+}
+
 /// Build a target path inside `root`, checking every existing parent for
 /// symlinks and non-directories. The final component may not exist.
 pub fn safe_target(root: &Path, rel: &[u8]) -> Result<PathBuf, SafetyError> {

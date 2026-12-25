@@ -7,6 +7,7 @@ use std::io;
 pub mod config;
 pub mod glob;
 pub mod hash;
+pub mod lock;
 pub mod manifest;
 pub mod safety;
 pub mod scrub;

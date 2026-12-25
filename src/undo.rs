@@ -2,7 +2,7 @@
 //! hashed before writing and every written file is hashed again.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,7 @@ pub fn resolve_id(state: &State, spec: Option<&str>) -> Result<String> {
 
 pub fn restore(state: &State, spec: Option<&str>) -> Result<RestoreReport> {
     let started = Instant::now();
+    let _lock = crate::lock::RepoLock::acquire(state)?;
     let id = resolve_id(state, spec)?;
     let snap_dir = state.snapshots_dir().join(&id);
     let manifest = Manifest::load(&snap_dir)?;
@@ -70,9 +71,7 @@ pub fn restore(state: &State, spec: Option<&str>) -> Result<RestoreReport> {
         ));
     }
 
-    let backup_dir = state
-        .backups_dir()
-        .join(format!("{}-pre-undo", util::stamp(util::now_unix())));
+    let backup_dir = unique_backup_dir(state);
     fs::create_dir_all(backup_dir.join("files"))?;
     let mut notes = String::new();
     let mut backed_up = 0;
@@ -84,6 +83,13 @@ pub fn restore(state: &State, spec: Option<&str>) -> Result<RestoreReport> {
 
     for (index, entry) in manifest.entries.iter().enumerate() {
         let rel_str = String::from_utf8_lossy(&entry.rel).to_string();
+        if safety::is_protected(&entry.rel) {
+            failures.push((
+                rel_str,
+                "protected path (.vars or .git) was not restored".to_string(),
+            ));
+            continue;
+        }
         let target = match safety::safe_target(&state.root, &entry.rel) {
             Ok(p) => p,
             Err(e) => {
@@ -145,7 +151,14 @@ pub fn restore(state: &State, spec: Option<&str>) -> Result<RestoreReport> {
         let entry = &manifest.entries[index];
         let rel_str = String::from_utf8_lossy(&entry.rel).to_string();
         let blob = snap_dir.join("files").join(util::bytes_to_path(&entry.rel));
-        match hash::hash_file(&blob) {
+        let mut blob_file = match util::open_regular_nofollow(&blob) {
+            Ok(f) => f,
+            Err(e) => {
+                failures.push((rel_str, format!("cannot open snapshot blob: {e}")));
+                continue;
+            }
+        };
+        match hash::hash_reader(&mut blob_file) {
             Ok((sha, _)) if sha == entry.sha256 => {}
             Ok(_) => {
                 mismatches.push(format!("{rel_str}: snapshot blob checksum mismatch"));
@@ -155,6 +168,10 @@ pub fn restore(state: &State, spec: Option<&str>) -> Result<RestoreReport> {
                 failures.push((rel_str, format!("cannot read snapshot blob: {e}")));
                 continue;
             }
+        }
+        if blob_file.rewind().is_err() {
+            failures.push((rel_str, "cannot re-read snapshot blob".to_string()));
+            continue;
         }
         if let Err(e) = safety::ensure_parents(&state.root, &target) {
             failures.push((rel_str, e.to_string()));
@@ -166,11 +183,11 @@ pub fn restore(state: &State, spec: Option<&str>) -> Result<RestoreReport> {
             index
         ));
         let write_result = (|| -> std::io::Result<u64> {
-            let mut src = fs::File::open(&blob)?;
             let mut dst = fs::File::create(&tmp)?;
-            let copied = std::io::copy(&mut src, &mut dst)?;
+            let copied = std::io::copy(&mut blob_file, &mut dst)?;
             dst.flush()?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(entry.mode))?;
+            // Drop setuid, setgid and sticky bits from a restored file.
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(entry.mode & 0o777))?;
             fs::rename(&tmp, &target)?;
             Ok(copied)
         })();
@@ -183,7 +200,7 @@ pub fn restore(state: &State, spec: Option<&str>) -> Result<RestoreReport> {
                 Ok((sha, _)) => {
                     mismatches.push(format!(
                         "{rel_str}: restored file checksum mismatch (want {}, got {sha})",
-                        &entry.sha256[..12.min(entry.sha256.len())]
+                        short_sha(&entry.sha256)
                     ));
                     let _ = fs::remove_file(&tmp);
                 }
@@ -212,6 +229,23 @@ pub fn restore(state: &State, spec: Option<&str>) -> Result<RestoreReport> {
     })
 }
 
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(12).collect()
+}
+
+/// Backup folders are named by the second; add a counter so two restores in
+/// the same second never share a folder.
+fn unique_backup_dir(state: &State) -> PathBuf {
+    let base = format!("{}-pre-undo", util::stamp(util::now_unix()));
+    let mut candidate = state.backups_dir().join(&base);
+    let mut n = 2;
+    while candidate.exists() {
+        candidate = state.backups_dir().join(format!("{base}-{n}"));
+        n += 1;
+    }
+    candidate
+}
+
 /// Restore a snapshot for tests: same code path, typed errors.
 pub fn restore_path(state: &State, id: &str) -> Result<RestoreReport> {
     restore(state, Some(id))
@@ -228,4 +262,169 @@ pub fn target_for(root: &Path, rel: &[u8]) -> Result<PathBuf> {
 #[allow(dead_code)]
 pub fn rel_bytes(path: &Path) -> Vec<u8> {
     path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn setup(tag: &str) -> (PathBuf, State) {
+        let root = std::env::temp_dir().join(format!(
+            "vars-undo-{tag}-{}-{}",
+            std::process::id(),
+            util::now_unix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let state = State::init(&root).unwrap().0;
+        (root, state)
+    }
+
+    #[test]
+    fn protected_paths_are_never_restored() {
+        let (root, state) = setup("protected");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        fs::write(root.join("a.txt"), "a\n").unwrap();
+        let m = snapshot::create(&state, "test").unwrap();
+        let manifest_path = state
+            .snapshots_dir()
+            .join(&m.id)
+            .join(crate::manifest::MANIFEST_NAME);
+        let mut text = fs::read_to_string(&manifest_path).unwrap();
+        let first = text
+            .lines()
+            .find(|l| l.starts_with("f\t"))
+            .unwrap()
+            .to_string();
+        let mut parts = first.split('\t');
+        let sha = parts.nth(1).unwrap().to_string();
+        let size = parts.next().unwrap();
+        let mode = parts.next().unwrap();
+        for rel in [".vars/config.v1", ".git/config"] {
+            text.push_str(&format!("f\t{sha}\t{size}\t{mode}\t{rel}\n"));
+        }
+        fs::write(&manifest_path, text).unwrap();
+
+        let report = restore(&state, Some(&m.id)).unwrap();
+        assert!(report
+            .failures
+            .iter()
+            .any(|(p, why)| p == ".git/config" && why.contains("protected")));
+        assert!(report
+            .failures
+            .iter()
+            .any(|(p, why)| p == ".vars/config.v1" && why.contains("protected")));
+        assert!(fs::read_to_string(state.dir.join(crate::config::FILE_NAME))
+            .unwrap()
+            .contains("max_file_bytes"));
+        assert_eq!(
+            fs::read_to_string(root.join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn restore_drops_setuid_bits() {
+        let (root, state) = setup("mode");
+        let path = root.join("tool.sh");
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o4755)).unwrap();
+        let m = snapshot::create(&state, "test").unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let report = restore(&state, Some(&m.id)).unwrap();
+        // tool.sh plus the .gitignore that init created.
+        assert!(report.restored >= 1, "{report:?}");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn two_restores_keep_separate_backups() {
+        let (root, state) = setup("backupdirs");
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        let m = snapshot::create(&state, "test").unwrap();
+        fs::write(root.join("a.txt"), "v2\n").unwrap();
+        restore(&state, Some(&m.id)).unwrap();
+        fs::write(root.join("a.txt"), "v3\n").unwrap();
+        restore(&state, Some(&m.id)).unwrap();
+
+        let dirs: Vec<PathBuf> = fs::read_dir(state.backups_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(dirs.len(), 2, "backups share a folder: {dirs:?}");
+        let mut kept = String::new();
+        for dir in &dirs {
+            let path = dir.join("files/a.txt");
+            if let Ok(text) = fs::read_to_string(path) {
+                kept.push_str(&text);
+            }
+        }
+        assert!(kept.contains("v2") && kept.contains("v3"), "kept: {kept}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn restore_is_blocked_while_the_repo_lock_is_held() {
+        let (root, state) = setup("lock");
+        fs::write(root.join("a.txt"), "x\n").unwrap();
+        snapshot::create(&state, "test").unwrap();
+        let _lock = crate::lock::RepoLock::acquire(&state).unwrap();
+        let err = restore(&state, None).unwrap_err().to_string();
+        assert!(err.contains("another vars command"), "{err}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn restore_replaces_a_symlink_without_writing_through_it() {
+        let (root, state) = setup("symlinkleaf");
+        let outside = std::env::temp_dir().join(format!(
+            "vars-undo-outside-{}-{}",
+            std::process::id(),
+            util::now_unix()
+        ));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("notes.txt"), "original\n").unwrap();
+        let m = snapshot::create(&state, "test").unwrap();
+        fs::remove_file(root.join("notes.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.join("victim.txt"), root.join("notes.txt")).unwrap();
+
+        let report = restore(&state, Some(&m.id)).unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(
+            !outside.join("victim.txt").exists(),
+            "restore wrote through the symlink"
+        );
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn restore_handles_read_only_and_resized_files() {
+        let (root, state) = setup("readonly");
+        fs::write(root.join("a.txt"), "small\n").unwrap();
+        let m = snapshot::create(&state, "test").unwrap();
+        fs::write(root.join("a.txt"), "much longer content now\n").unwrap();
+        fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+
+        let report = restore(&state, Some(&m.id)).unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "small\n");
+        let backup = fs::read_to_string(report.backup_dir.join("files/a.txt")).unwrap();
+        assert_eq!(backup, "much longer content now\n");
+        fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o644)).ok();
+        fs::remove_dir_all(&root).ok();
+    }
 }

@@ -44,9 +44,10 @@ pub fn unescape(s: &str) -> Vec<u8> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &s[i + 1..i + 3];
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
+            let hi = hex_value(bytes[i + 1]);
+            let lo = hex_value(bytes[i + 2]);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push(hi * 16 + lo);
                 i += 3;
                 continue;
             }
@@ -55,6 +56,15 @@ pub fn unescape(s: &str) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub fn human_bytes(bytes: u64) -> String {
@@ -119,9 +129,31 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Copy a file and hash it in one streaming pass.
+/// Open a file for reading without following a symlink at the final path
+/// component. The file must be a regular file.
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+
+pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Copy a file and hash it in one streaming pass. Refuses symlinks.
 pub fn copy_and_hash(src: &Path, dst: &Path) -> io::Result<(String, u64)> {
-    let mut reader = File::open(src)?;
+    let mut reader = open_regular_nofollow(src)?;
     let mut writer = File::create(dst)?;
     let mut hasher = crate::hash::Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -172,6 +204,34 @@ mod tests {
         assert_eq!(unescape(&escape(raw)), raw.to_vec());
         assert!(!escape(raw).contains('\t'));
         assert!(!escape(raw).contains('\n'));
+    }
+
+    #[test]
+    fn unescape_handles_multibyte_and_bad_percent() {
+        // A corrupted manifest must never panic while unescaping.
+        assert_eq!(unescape("%€abc"), b"%\xe2\x82\xacabc".to_vec());
+        assert_eq!(unescape("%"), b"%".to_vec());
+        assert_eq!(unescape("%zz"), b"%zz".to_vec());
+        assert_eq!(unescape("caf\u{e9}%41"), b"caf\xc3\xa9A".to_vec());
+    }
+
+    #[test]
+    fn copy_refuses_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir =
+            std::env::temp_dir().join(format!("vars-copy-{}-{}", std::process::id(), now_unix()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.txt");
+        fs::write(&real, b"secret").unwrap();
+        let link = dir.join("link.txt");
+        symlink(&real, &link).unwrap();
+        assert!(open_regular_nofollow(&link).is_err());
+        assert!(copy_and_hash(&link, &dir.join("out.txt")).is_err());
+        let (sha, size) = copy_and_hash(&real, &dir.join("out2.txt")).unwrap();
+        assert_eq!(size, 6);
+        assert_eq!(sha.len(), 64);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
