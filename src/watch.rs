@@ -17,6 +17,7 @@ use crate::{err, Error, Result};
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }
 
 const SIGINT: i32 = 2;
@@ -104,6 +105,19 @@ fn send(pid: i32, sig: i32) {
     }
 }
 
+/// Reap a direct child if it has exited. No-op when the pid is not our child.
+/// Used to clear zombies on macOS after a kill.
+fn reap_child(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    unsafe {
+        let mut status: i32 = 0;
+        // WNOHANG == 1 on both Linux and macOS.
+        let _ = waitpid(pid, &mut status, 1);
+    }
+}
+
 fn send_group(pgid: i32, sig: i32) {
     if pgid > 1 {
         unsafe {
@@ -125,7 +139,17 @@ fn terminate_tree(pid: i32, pgid: i32) -> bool {
     }
     send_group(pgid, SIGKILL);
     send(pid, SIGKILL);
-    std::thread::sleep(Duration::from_millis(50));
+    // On platforms without /proc (macOS) a freshly killed process can linger
+    // as a zombie until its parent reaps it. Reap the direct child we own and
+    // give the OS a moment to tear down the rest of the group before deciding.
+    reap_child(pid);
+    for _ in 0..20 {
+        if !pid_alive(pid) && !group_alive(pgid) {
+            return true;
+        }
+        reap_child(pid);
+        std::thread::sleep(Duration::from_millis(50));
+    }
     !pid_alive(pid) && !group_alive(pgid)
 }
 
