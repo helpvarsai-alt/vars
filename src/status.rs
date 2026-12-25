@@ -13,7 +13,11 @@ pub fn run(state: &State) -> Result<()> {
         util::human_bytes(state.disk_used())
     );
 
-    let snapshots = crate::snapshot::list(state)?;
+    let loaded = crate::snapshot::list_with_errors(state)?;
+    for (id, why) in &loaded.errors {
+        println!("warning    snapshot {id} is unreadable: {why}");
+    }
+    let snapshots = loaded.infos;
     let snap_total = crate::snapshot::total_bytes(state);
     println!(
         "snapshots  {} ({})",

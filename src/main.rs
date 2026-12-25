@@ -38,15 +38,37 @@ fn run(args: &[OsString]) -> Result<i32> {
             println!("vars {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
-        "init" => cmd_init(),
+        "init" => {
+            no_extra_args("init", rest)?;
+            cmd_init()
+        }
         "watch" => cmd_watch(rest),
-        "snapshots" => cmd_snapshots(),
+        "snapshots" => {
+            no_extra_args("snapshots", rest)?;
+            cmd_snapshots()
+        }
         "undo" => cmd_undo(rest),
-        "stop" => cmd_stop(),
+        "stop" => {
+            no_extra_args("stop", rest)?;
+            cmd_stop()
+        }
         "scrub" => cmd_scrub(rest),
-        "status" => cmd_status(),
+        "status" => {
+            no_extra_args("status", rest)?;
+            cmd_status()
+        }
         other => err(format!("unknown command '{other}'. Try `vars help`.")),
     }
+}
+
+fn no_extra_args(command: &str, args: &[OsString]) -> Result<()> {
+    if let Some(extra) = args.first() {
+        return err(format!(
+            "{command} takes no arguments, got '{}'",
+            extra.to_string_lossy()
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_init() -> Result<i32> {
@@ -142,7 +164,11 @@ fn parse_number(value: &OsString, flag: &str) -> Result<u64> {
 
 fn cmd_snapshots() -> Result<i32> {
     let state = State::discover(&cwd())?;
-    let snapshots = vars::snapshot::list(&state)?;
+    let loaded = vars::snapshot::list_with_errors(&state)?;
+    for (id, why) in &loaded.errors {
+        eprintln!("vars: warning: snapshot {id} is unreadable: {why}");
+    }
+    let snapshots = loaded.infos;
     if snapshots.is_empty() {
         println!("no snapshots yet. Run `vars watch -- <command>`.");
         return Ok(0);

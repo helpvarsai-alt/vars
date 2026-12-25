@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::state::State;
@@ -74,6 +74,17 @@ pub fn collect_values(state: &State, extra: &[PathBuf]) -> Result<Vec<Vec<u8>>> 
                 for value in parse_secret_text(&text, state.config.min_secret_len) {
                     values.insert(value);
                 }
+                // Key files have no KEY=value lines. Every real line of them
+                // is secret material (a PEM body, a token), so collect those
+                // lines too; the BEGIN and END markers alone are not secrets.
+                if key_material(&name) {
+                    for line in text.lines() {
+                        let line = line.trim();
+                        if line.len() >= state.config.min_secret_len && !line.starts_with("-----") {
+                            values.insert(line.as_bytes().to_vec());
+                        }
+                    }
+                }
             }
         }
     }
@@ -87,6 +98,15 @@ pub fn collect_values(state: &State, extra: &[PathBuf]) -> Result<Vec<Vec<u8>>> 
     let mut out: Vec<Vec<u8>> = values.into_iter().collect();
     out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     Ok(out)
+}
+
+fn key_material(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.starts_with("id_")
+        || lower.starts_with("credentials")
+        || lower.starts_with("secrets")
 }
 
 /// Parse `KEY=value`, `KEY: value`, quoted values, `export KEY=value`.
@@ -190,6 +210,7 @@ pub fn scrub_file(state: &State, path: &Path, extra: &[PathBuf]) -> Result<Scrub
     if !meta.is_file() {
         return err(format!("{} is not a regular file", path.display()));
     }
+    let _lock = crate::lock::RepoLock::acquire(state)?;
     let values = collect_values(state, extra)?;
     let bytes_in = meta.len();
     if values.is_empty() {
@@ -205,21 +226,44 @@ pub fn scrub_file(state: &State, path: &Path, extra: &[PathBuf]) -> Result<Scrub
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "log".to_string());
-    let backup = path.with_file_name(format!(
-        "{file_name}.vars-backup-{}",
-        util::stamp(util::now_unix())
-    ));
+    // Keep the backup in the gitignored state folder, not next to the log.
+    // A backup beside the log would be picked up by the next snapshot and
+    // could be committed with the secret still in it.
+    let backup_dir = state.backups_dir().join("scrub");
+    fs::create_dir_all(&backup_dir)?;
+    let stamp = util::stamp(util::now_unix());
+    let mut backup = backup_dir.join(format!("{file_name}-{stamp}"));
+    let mut n = 2;
+    while backup.exists() {
+        backup = backup_dir.join(format!("{file_name}-{stamp}-{n}"));
+        n += 1;
+    }
     fs::copy(path, &backup)?;
 
     let tmp = path.with_file_name(format!("{file_name}.vars-tmp-{}", std::process::id()));
-    let replacements = {
+    let result = (|| -> Result<usize> {
         let src = fs::File::open(path)?;
-        let mut dst = fs::File::create(&tmp)?;
+        let mut dst = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
         let n = redact_stream(src, &mut dst, &values)?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(meta.permissions().mode()))?;
-        n
+        Ok(n)
+    })();
+    let replacements = match result {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
     };
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io(e));
+    }
     let bytes_out = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     Ok(ScrubReport {
         replacements,
@@ -284,6 +328,27 @@ mod tests {
         assert!(found.contains(&b"postgres://user:pass@host/db".to_vec()));
         assert!(!found.iter().any(|v| v == b"abc"));
         assert!(!found.iter().any(|v| v == b"q"));
+    }
+
+    #[test]
+    fn key_file_body_lines_are_secret_values() {
+        let root = std::env::temp_dir().join(format!(
+            "vars-scrub-key-{}-{}",
+            std::process::id(),
+            util::now_unix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("id_rsa"),
+            "-----BEGIN PRIVATE KEY-----\nMIIEabcdefghijklmnop\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let st = State::init(&root).unwrap().0;
+        let values = collect_values(&st, &[]).unwrap();
+        assert!(values.contains(&b"MIIEabcdefghijklmnop".to_vec()));
+        assert!(!values.iter().any(|v| v.starts_with(b"-----BEGIN")));
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
