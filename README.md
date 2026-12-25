@@ -1,10 +1,20 @@
 # vars
 
-One Rust binary, zero accounts, zero network.
+Local safety guard for AI coding agents: snapshot, spend-cap, undo, and scrub. One static Rust binary (~1.5 MB). Zero dependencies. Zero accounts. Zero network.
 
-`vars watch --cap 2.00` guards the run. `vars undo` brings back the files it deleted.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-blue)]()
+[![Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)]()
 
-Linux and macOS. No Windows in v1.
+![vars demo](docs/demo.gif)
+<!-- Vars: record ./demo.sh as a GIF and save it to docs/demo.gif -->
+
+```
+vars watch --cap 2.00 -- claude
+vars undo
+```
+
+Linux and macOS. No Windows.
 
 ---
 
@@ -20,6 +30,8 @@ AI coding agents break real work in ways git does not cover:
 - Secrets land in agent logs and commits.
 
 ## What vars does
+
+See [REDTEAM.md](REDTEAM.md) for the threat model and the red-team tests.
 
 - **Snapshot first.** `vars watch` saves the working tree before the agent starts
   and again after every risky checkpoint.
@@ -42,60 +54,50 @@ no third-party dependencies.
 
 ## Install
 
-From a clone:
+macOS (Apple Silicon):
 
 ```sh
-cargo install --path .
+curl -fsSL https://github.com/helpvarsai-alt/vars/releases/latest/download/vars-aarch64-apple-darwin.tar.gz | tar xz
+sudo mv vars /usr/local/bin/
 ```
 
-After the first GitHub release (Linux x86_64, static):
+macOS (Intel):
+
+```sh
+curl -fsSL https://github.com/helpvarsai-alt/vars/releases/latest/download/vars-x86_64-apple-darwin.tar.gz | tar xz
+sudo mv vars /usr/local/bin/
+```
+
+Linux (x86_64):
 
 ```sh
 curl -fsSL https://github.com/helpvarsai-alt/vars/releases/latest/download/vars-x86_64-unknown-linux-gnu.tar.gz | tar xz
 sudo mv vars /usr/local/bin/
 ```
 
+From source:
+
+```sh
+cargo install --path .
+```
+
+`cargo install vars-cli` works once the crate is published.
+
 The binary is `vars`. The crate is named `vars-cli` because `vars` is already
 taken on crates.io.
 
 ## Quick start
 
-```sh
-cd your-project
-vars init
-
-# Guard an agent session with a $2.00 spend cap
-vars watch --cap 2.00 -- claude
-
-# Or guard any shell command
-vars watch --time 600 -- make test
-
-# List snapshots
-vars snapshots
-
-# Bring files back
-vars undo
-```
-
-Try the demo:
-
-```sh
-./demo.sh
-```
-
-## Use with Claude Code
+Claude Code:
 
 ```sh
 cd your-project
 vars init
-vars install-hooks        # writes .claude/settings.json
+vars install-hooks
 vars watch --agent claude --cap 2.00 -- claude
 ```
 
-Claude Code prints `Estimated cost: $X.XX`. vars reads that line and trips
-`--cap` from it. The hooks snapshot before risky edits and checkpoint after.
-
-## Use with Codex
+Codex:
 
 ```sh
 cd your-project
@@ -103,15 +105,17 @@ vars init
 vars watch --agent codex --cap-tokens 100000 -- codex
 ```
 
-Codex prints token counts (`tokens used` / `Token usage: total=...`). vars trips
-`--cap-tokens` from them. Codex has no stable hook file, so use `vars snapshot`
-in your wrapper or set `VARS_AUTO_SNAPSHOT=1`.
+Any command:
 
-## Hooks
+```sh
+vars watch --time 600 -- make test
+```
 
-`vars install-hooks` writes a Claude Code settings file with PreToolUse and
-PostToolUse hooks. `vars uninstall-hooks` restores the previous file. For tools
-without hooks, call `vars snapshot` yourself.
+Try the demo:
+
+```sh
+./demo.sh
+```
 
 `demo.sh` makes 203 files, runs a fake agent that deletes them, then restores
 them with `vars undo`.
@@ -151,14 +155,24 @@ Takes a snapshot before the command starts. While the command runs it:
 
 Exit code 124 means a cap stopped the run. 130 means an interrupt.
 
-**Spend source.** vars does not read your agent's billing. It reads a dollar
-amount from a local file: `--cost-log FILE`, `$VARS_COST_LOG`, or the default
-`$VARS_SPEND_FILE` that vars passes to the child (under `.vars/tmp/`). The file
-holds one running total, for example `1.25` or `spend 1.25`. Only a bare number,
-or a number on a line that names `cost`, `spend`, `total`, `usd` or `$`, counts;
-clock values such as `elapsed 3600` and timestamps are ignored. vars never
-deletes or edits a cost file you name. If nothing writes the file, `--cap`
-cannot trip, and vars says so at start. The time cap always works.
+With `--agent claude`, vars reads Claude Code's `Estimated cost:` or
+`Total cost:` line and trips `--cap` from it. With `--agent codex`, vars reads
+`tokens used` and `Token usage: total=...` and trips `--cap-tokens` from it.
+
+**Spend source.** vars does not read your agent's billing. With `--agent` it
+parses the agent's own output. Otherwise it reads a dollar amount from a local
+file: `--cost-log FILE`, `$VARS_COST_LOG`, or the default `$VARS_SPEND_FILE`
+that vars passes to the child (under `.vars/tmp/`). The file holds one running
+total, for example `1.25` or `spend 1.25`. Only a bare number, or a number on a
+line that names `cost`, `spend`, `total`, `usd` or `$`, counts; clock values
+such as `elapsed 3600` and timestamps are ignored. vars never deletes or edits
+a cost file you name. If nothing writes the file, `--cap` cannot trip, and vars
+says so at start. The time cap always works.
+
+### `vars snapshot`
+
+Takes one snapshot now and prints its id. Use it from a wrapper or a hook for
+tools that have no hook support.
 
 ### `vars undo`
 
@@ -195,6 +209,17 @@ Values are never printed.
 One screen: root, state size, snapshot count and total, last snapshot, recorded
 runs and live runs.
 
+### `vars hook`
+
+Reads hook JSON on stdin. `pre-tool-use` snapshots before a risky edit.
+`post-tool-use` takes a checkpoint snapshot.
+
+### `vars install-hooks` and `vars uninstall-hooks`
+
+`install-hooks` writes a Claude Code settings file with PreToolUse and
+PostToolUse hooks. With `codex` it prints the manual steps, because Codex has
+no stable hook file. `uninstall-hooks` restores the previous settings file.
+
 ## State layout
 
 ```
@@ -213,13 +238,15 @@ Snapshot ids look like `20261225T055132Z-watch-start`. `.vars/` is gitignored.
 All numbers below come from this repository's tests on a 2 vCPU, 4 GB RAM VM
 (Ubuntu 24.04, rustc 1.101.0, release build). They are not estimates.
 
+**Headline: 20,000 files (81.9 MB) restored in 9.78 s with 16,116 KiB (15.7 MiB) peak RSS.**
+
 | What | Files | Data | Result |
 |---|---|---|---|
 | 14k restore test (`tests/restore_14k.rs`) | 14,000 | 3.7 MiB | snapshot 9.00 s, undo 5.66 s |
 | Big folder benchmark (`tests/bench.rs`) | 20,000 | 81.9 MB | snapshot 5.34 s, restore 9.78 s |
 | Benchmark throughput | 20,000 | 81.9 MB | 2,044 files/s restore |
 | Benchmark peak memory | 20,000 | 81.9 MB | 16,116 KiB (15.7 MiB) RSS |
-| Second snapshot, unchanged tree | 20,000 | 81.9 MB | 5.45 s (was 7.32 s first run) |
+| Second snapshot, unchanged tree | 20,000 | 81.9 MB | 5.45 s (first run 7.32 s) |
 | Demo (`demo.sh`) | 203 | 1.8 KiB | 1 file left after the fake agent, 203 after undo, undo 0.09 s (0.07 s on an earlier run) |
 | Binary, Linux x86_64, `+crt-static` | | | 1,509,728 bytes, static-pie, no runtime library deps |
 
@@ -253,16 +280,14 @@ cargo test
 
 ## Limits (read these)
 
-- **Spend is only as good as your cost file.** Without a writer for the cost
-  file, only the time cap can stop a run.
-- **Checkpoints are on a timer, not semantic.** vars cannot know which agent
-  step is risky. A checkpoint is made when the tree changed.
-- **Full copies.** No dedup and no compression, so each snapshot costs about
-  the size of the tree. The 2 GB total cap and pruning bound this.
-- **Symlinks are not followed and not restored.** They are listed as skipped.
-- **Secret files stay out of snapshots.** This is the point, but it means undo
-  cannot restore a secret file that an agent deleted. Keep those in a password
-  manager or your own backup.
+- The spend cap needs the agent's own output or a cost file.
+- Checkpoints are timer based.
+- `.vars` is a full-copy store with a 2 GB warning and oldest-first pruning.
+- Symlinks are skipped.
+- Secret files are excluded from snapshots.
+
+<details><summary>Detailed technical & OS edge cases</summary>
+
 - **Undo does not delete files the agent created.** It only restores paths that
   are in the snapshot. Review new files yourself.
 - **Hard links become separate files** after a restore.
@@ -290,6 +315,8 @@ cargo test
 - **A hard kill of `vars` leaves a run record and a temp folder.** The agent
   keeps running by design and `vars stop` can still find it.
 - **Linux and macOS only.**
+
+</details>
 
 ## Config
 
