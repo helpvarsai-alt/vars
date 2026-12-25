@@ -542,7 +542,7 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
                 let reader = BufReader::new(stdout);
                 let mut out = std::io::stdout();
                 let mut awaiting_tokens = false;
-                for line in reader.lines().flatten() {
+                for line in reader.lines().map_while(|r| r.ok()) {
                     let _ = writeln!(out, "{line}");
                     let _ = out.flush();
                     parse_agent_line(&name, &line, &spend, &tokens, &mut awaiting_tokens);
@@ -558,7 +558,7 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
                 let reader = BufReader::new(stderr);
                 let mut errout = std::io::stderr();
                 let mut awaiting_tokens = false;
-                for line in reader.lines().flatten() {
+                for line in reader.lines().map_while(|r| r.ok()) {
                     let _ = writeln!(errout, "{line}");
                     let _ = errout.flush();
                     parse_agent_line(&name, &line, &spend, &tokens, &mut awaiting_tokens);
