@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 - 2026-12-25
+
+- `vars watch --agent claude|codex` reads the agent's own spend output and trips
+  `--cap` (Claude dollars) or `--cap-tokens` (Codex tokens) without a wrapper.
+- `vars snapshot`, `vars hook pre-tool-use|post-tool-use`,
+  `vars install-hooks` and `vars uninstall-hooks` for agent hooks.
+- Incremental snapshots hardlink unchanged files from the previous snapshot.
+- macOS process checks use `ps` instead of `/proc`.
+- README quick starts for Claude Code and Codex.
+
 ## 0.1.1 - 2026-12-25
 
 Security and data-loss fixes after a red-team pass. See [REDTEAM.md](REDTEAM.md).

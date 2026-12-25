@@ -83,6 +83,36 @@ Try the demo:
 ./demo.sh
 ```
 
+## Use with Claude Code
+
+```sh
+cd your-project
+vars init
+vars install-hooks        # writes .claude/settings.json
+vars watch --agent claude --cap 2.00 -- claude
+```
+
+Claude Code prints `Estimated cost: $X.XX`. vars reads that line and trips
+`--cap` from it. The hooks snapshot before risky edits and checkpoint after.
+
+## Use with Codex
+
+```sh
+cd your-project
+vars init
+vars watch --agent codex --cap-tokens 100000 -- codex
+```
+
+Codex prints token counts (`tokens used` / `Token usage: total=...`). vars trips
+`--cap-tokens` from them. Codex has no stable hook file, so use `vars snapshot`
+in your wrapper or set `VARS_AUTO_SNAPSHOT=1`.
+
+## Hooks
+
+`vars install-hooks` writes a Claude Code settings file with PreToolUse and
+PostToolUse hooks. `vars uninstall-hooks` restores the previous file. For tools
+without hooks, call `vars snapshot` yourself.
+
 `demo.sh` makes 203 files, runs a fake agent that deletes them, then restores
 them with `vars undo`.
 
@@ -90,12 +120,16 @@ them with `vars undo`.
 
 ```
 vars init
-vars watch [--cap DOLLARS] [--time SECS] [--cost-log FILE] [--checkpoint SECS] -- COMMAND [ARGS...]
+vars watch [--agent claude|codex] [--cap N] [--cap-tokens N] [--time SECS] [--cost-log FILE] [--checkpoint SECS] -- COMMAND [ARGS...]
+vars snapshot [REASON]
 vars snapshots
 vars undo [SNAPSHOT]
 vars stop
 vars scrub FILE [--secret-file FILE]...
 vars status
+vars hook pre-tool-use|post-tool-use
+vars install-hooks [claude|codex]
+vars uninstall-hooks
 ```
 
 ### `vars init`
@@ -181,10 +215,11 @@ All numbers below come from this repository's tests on a 2 vCPU, 4 GB RAM VM
 
 | What | Files | Data | Result |
 |---|---|---|---|
-| 14k restore test (`tests/restore_14k.rs`) | 14,000 | 3.7 MiB | snapshot 7.55 s, undo 4.70 s |
-| Big folder benchmark (`tests/bench.rs`) | 20,000 | 81.9 MB | snapshot 4.92 s, restore 8.00 s |
-| Benchmark throughput | 20,000 | 81.9 MB | 2,499 files/s restore |
-| Benchmark peak memory | 20,000 | 81.9 MB | 16,484 KiB (16.1 MiB) RSS |
+| 14k restore test (`tests/restore_14k.rs`) | 14,000 | 3.7 MiB | snapshot 9.00 s, undo 5.66 s |
+| Big folder benchmark (`tests/bench.rs`) | 20,000 | 81.9 MB | snapshot 5.34 s, restore 9.78 s |
+| Benchmark throughput | 20,000 | 81.9 MB | 2,044 files/s restore |
+| Benchmark peak memory | 20,000 | 81.9 MB | 16,116 KiB (15.7 MiB) RSS |
+| Second snapshot, unchanged tree | 20,000 | 81.9 MB | 5.45 s (was 7.32 s first run) |
 | Demo (`demo.sh`) | 203 | 1.8 KiB | 1 file left after the fake agent, 203 after undo, undo 0.09 s (0.07 s on an earlier run) |
 | Binary, Linux x86_64, `+crt-static` | | | 1,509,728 bytes, static-pie, no runtime library deps |
 
@@ -235,8 +270,9 @@ cargo test
   cap kill. vars does not scan the whole system for such processes.
 - **Checksum mismatch is reported, not repaired.** A damaged snapshot blob is
   skipped and named.
-- **Not tested with a live Claude Code or Codex run.** No agent was installed on
-  the machine that built this.
+- **Tested with recorded Claude Code and Codex output lines, not a live run.** No
+  agent was installed on the machine that built this. Spend parsing may miss a
+  format the tools print in a version we did not capture.
 - **Cost files are read strictly.** A cost file line counts only when it is a
   bare number or names `cost`, `spend`, `total`, `usd` or `$`. A line like
   `elapsed 3600` is ignored on purpose.
@@ -248,9 +284,9 @@ cargo test
   self-consistent, but it may mix two versions of that file.
 - **Pruning happens before a new snapshot is written.** When the total is over
   the limit, old snapshots go first, even if the new snapshot then fails.
-- **On macOS, pid reuse is not checked.** Linux compares the process start time;
-  macOS falls back to the process group. A zombie can also make `vars` wait 2 s
-  and print "may still run" after a kill.
+- **On macOS, pid reuse is checked with process elapsed time.** It is less exact
+  than Linux's start-time check and can be fooled in rare cases. A zombie can
+  also make `vars` wait up to 2 s and print "may still run" after a kill.
 - **A hard kill of `vars` leaves a run record and a temp folder.** The agent
   keeps running by design and `vars stop` can still find it.
 - **Linux and macOS only.**
