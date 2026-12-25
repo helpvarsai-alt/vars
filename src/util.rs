@@ -151,6 +151,23 @@ pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Hash a file in one streaming pass. Refuses symlinks.
+pub fn hash_file(src: &Path) -> io::Result<(String, u64)> {
+    let mut reader = open_regular_nofollow(src)?;
+    let mut hasher = crate::hash::Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((crate::hash::hex(&hasher.finish()), total))
+}
+
 /// Copy a file and hash it in one streaming pass. Refuses symlinks.
 pub fn copy_and_hash(src: &Path, dst: &Path) -> io::Result<(String, u64)> {
     let mut reader = open_regular_nofollow(src)?;

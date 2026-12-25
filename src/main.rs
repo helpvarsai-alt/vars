@@ -363,14 +363,17 @@ fn cmd_status() -> Result<i32> {
 }
 
 fn cmd_snapshot(args: &[OsString]) -> Result<i32> {
-    let mut reason = "manual".to_string();
-    for arg in args {
-        let text = arg.to_string_lossy().to_string();
-        if text.starts_with('-') {
-            return err(format!("unknown option '{text}'"));
+    let reason = match args.len() {
+        0 => "manual".to_string(),
+        1 => {
+            let text = args[0].to_string_lossy().to_string();
+            if text.starts_with('-') {
+                return err(format!("unknown option '{text}'"));
+            }
+            text
         }
-        reason = text;
-    }
+        _ => return err("snapshot takes at most one reason"),
+    };
     let state = State::discover(&cwd())?;
     let m = vars::snapshot::create(&state, &reason)?;
     println!("vars snapshot: {} ({} files)", m.id, m.files);
@@ -386,22 +389,21 @@ fn cmd_hook(args: &[OsString]) -> Result<i32> {
         Ok(s) => s,
         Err(_) => return Ok(0),
     };
+    // Hooks must never block the agent or read unbounded input.
     let mut buf = String::new();
-    let _ = std::io::stdin().read_to_string(&mut buf);
+    let _ = std::io::stdin().take(1_000_000).read_to_string(&mut buf);
     match sub.as_str() {
         "pre-tool-use" => {
-            // Snapshot before any edit-like tool runs. Keep it cheap: only
-            // when the tool looks like it can change files.
             let risky = buf.contains("Write")
                 || buf.contains("Edit")
                 || buf.contains("Bash")
                 || buf.contains("MultiEdit");
             if risky {
-                let _ = vars::snapshot::create(&state, "hook-pre");
+                let _ = vars::snapshot::try_create(&state, "hook-pre");
             }
         }
         "post-tool-use" => {
-            let _ = vars::snapshot::create(&state, "hook-post");
+            let _ = vars::snapshot::try_create(&state, "hook-post");
         }
         _ => return err(format!("unknown hook '{sub}'")),
     }
@@ -439,7 +441,19 @@ fn cmd_install_hooks(args: &[OsString]) -> Result<i32> {
 }
 "#;
     if path.exists() && !backup.exists() {
-        let _ = fs::copy(&path, &backup);
+        fs::copy(&path, &backup).map_err(vars::Error::Io)?;
+    }
+    // Do not overwrite an already installed hooks file on a second install.
+    if path.exists()
+        && fs::read_to_string(&path)
+            .map(|s| s.contains("vars hook"))
+            .unwrap_or(false)
+    {
+        println!(
+            "vars install-hooks: already installed in {}",
+            path.display()
+        );
+        return Ok(0);
     }
     fs::write(&path, config).map_err(vars::Error::Io)?;
     println!("vars install-hooks: wrote {}", path.display());

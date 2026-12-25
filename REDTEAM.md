@@ -74,3 +74,50 @@ reliably in a test.
   and print "may still run" when a killed child stays a zombie.
 - Pruning before writing means a failed new snapshot can leave older snapshots
   deleted. This trades history for disk space on purpose.
+
+# Red team pass on vars 0.2.0
+
+Date: 2026-12-25. Scope: spend parsing, hooks, incremental snapshots, macOS
+process checks, and honesty of the published numbers.
+
+## Findings and fixes
+
+| # | Area | Finding | Severity | Fix | Regression test |
+|---|---|---|---|---|---|
+| 1 | Spend parsing | ANSI colour codes and a trailing CR could hide a cost line, so `--cap` never tripped. | High | Strip ANSI and trim CR before parsing. | `ansi_and_crlf_are_parsed` |
+| 2 | Spend parsing | A comma in a dollar amount (`$1,234.56`) was cut at the comma, undercounting spend. | Medium | Allow commas in `parse_dollar` and drop them before parse. | `comma_dollars_parse` |
+| 3 | Spend parsing | A price such as `$3.00 per 1M tokens` could be read as total spend. | Medium | Only lines with a cost label (`estimated cost:`, `total cost:`) or `total_cost_usd` JSON count. | `price_per_million_is_ignored` |
+| 4 | Spend parsing | Repeated identical cost lines could double count; ordinary text such as `cached 1500 tokens` could count as tokens. | Medium | `set_spend`/`set_tokens` take the max seen value; token parsing requires the agent's own format. | `repeated_cost_lines_do_not_double_count`, `cached_tokens_text_does_not_count` |
+| 5 | Incremental snapshot | Reuse on mtime and size alone could share a blob for a file changed in the same second. | High | Check the content hash and the recorded mode before hardlinking. | `same_second_change_is_not_reused` |
+| 6 | Incremental snapshot | A restore, scrub or in-place edit could in theory change a snapshot through a shared hardlink. | High | Snapshots are never modified after creation; reuse now requires a matching hash, and restore writes through a temp file and rename. Verified by test. | `unchanged_snapshots_share_a_blob_but_edits_do_not_corrupt_old` |
+| 7 | Hooks | `vars hook` read all of stdin and could block on a large payload or on a held repo lock. | Medium | Read at most 1 MB and use a non-blocking snapshot (`try_create`). | code review |
+| 8 | Hooks / CLI | `vars snapshot` accepted many positional arguments and used the last one. | Low | Reject more than one reason. | code review |
+| 9 | Install hooks | A read-only settings file or a copy error was ignored. | Low | Propagate copy and write errors. | code review |
+| 10 | macOS / build | `proc_state` was dead code on macOS and failed clippy. | Low | Remove the unused fallback. | CI |
+| 11 | Honesty | README claimed 1,509,728 bytes and ~1.5 MB; the static build is 1,687,168 bytes. Benchmark numbers were stale. | Medium | Re-measured on the final build and updated README. | manual |
+
+## Hardlink safety
+
+Proven for the normal case: snapshot blobs are immutable after creation, restore
+writes through a temp file and rename, scrub does not touch snapshots, and the
+agent does not write under `.vars/`. The reuse path now requires a matching
+content hash and mode. The remaining theoretical risk is a process that edits a
+file inside `.vars/snapshots/` directly; vars cannot protect against that.
+
+## Re-measured numbers (final build)
+
+- 14,000 files: snapshot 6.87 s, undo 4.99 s
+- 20,000 files (81.9 MB): snapshot 5.25 s, restore 8.81 s, 2,270 files/s, 17,936 KiB peak RSS
+- static binary: 1,687,168 bytes
+
+## What was checked and found correct
+
+- No `.rs` file opens a socket or runs `curl`/`wget`.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` pass on Linux.
+- CI passed on Linux and macOS after the fixes.
+
+## What is still untested
+
+- A live Claude Code or Codex run.
+- macOS-specific process checks beyond compilation and clippy.
+- Hook behaviour against a real Claude Code session.

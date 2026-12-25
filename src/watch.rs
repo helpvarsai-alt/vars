@@ -811,26 +811,27 @@ fn parse_agent_line(
     tokens: &Arc<Mutex<Option<u64>>>,
     awaiting_tokens: &mut bool,
 ) {
+    let line = strip_ansi(line);
     let lower = line.to_lowercase();
     // JSON payloads (Claude headless, Codex --json).
     if line.trim_start().starts_with('{') {
-        if let Some(v) = extract_json_number(line, "total_cost_usd") {
+        if let Some(v) = extract_json_number(&line, "total_cost_usd") {
             set_spend(spend, v);
         }
         // Codex turn.completed usage.
         if lower.contains("turn.completed") || lower.contains("\"usage\"") {
-            let input = extract_json_number(line, "input_tokens").unwrap_or(0.0) as u64;
-            let cached = extract_json_number(line, "cached_input_tokens").unwrap_or(0.0) as u64;
-            let output = extract_json_number(line, "output_tokens").unwrap_or(0.0) as u64;
+            let input = extract_json_number(&line, "input_tokens").unwrap_or(0.0) as u64;
+            let cached = extract_json_number(&line, "cached_input_tokens").unwrap_or(0.0) as u64;
+            let output = extract_json_number(&line, "output_tokens").unwrap_or(0.0) as u64;
             let reasoning =
-                extract_json_number(line, "reasoning_output_tokens").unwrap_or(0.0) as u64;
+                extract_json_number(&line, "reasoning_output_tokens").unwrap_or(0.0) as u64;
             if input + output + cached + reasoning > 0 {
                 set_tokens(tokens, input + cached + output + reasoning);
             }
         }
         // Claude usage counts (best effort).
-        if let Some(v) = extract_json_number(line, "total_input_tokens") {
-            let out = extract_json_number(line, "total_output_tokens").unwrap_or(0.0) as u64;
+        if let Some(v) = extract_json_number(&line, "total_input_tokens") {
+            let out = extract_json_number(&line, "total_output_tokens").unwrap_or(0.0) as u64;
             if v + out as f64 > 0.0 {
                 set_tokens(tokens, v as u64 + out);
             }
@@ -840,7 +841,7 @@ fn parse_agent_line(
     if agent == "claude" {
         for label in ["estimated cost:", "total cost:"] {
             if let Some(idx) = lower.find(label) {
-                if let Some(v) = parse_dollar(&line[idx..]) {
+                if let Some(v) = parse_dollar(&lower[idx..]) {
                     set_spend(spend, v);
                 }
             }
@@ -861,7 +862,7 @@ fn parse_agent_line(
         // "Token usage: total=..." or "Token usage so far: total=..."
         if lower.contains("token usage") {
             if let Some(idx) = lower.find("total=") {
-                let rest = &line[idx + "total=".len()..];
+                let rest = &lower[idx + "total=".len()..];
                 if let Some(v) = parse_int_prefix(rest) {
                     set_tokens(tokens, v);
                 }
@@ -869,7 +870,7 @@ fn parse_agent_line(
         }
         // Thread usage billing: ~$0.0123
         if lower.contains("thread usage") || lower.contains("~$") {
-            if let Some(v) = parse_dollar(line) {
+            if let Some(v) = parse_dollar(&lower) {
                 set_spend(spend, v);
             }
         }
@@ -888,12 +889,32 @@ fn set_tokens(shared: &Arc<Mutex<Option<u64>>>, value: u64) {
     }
 }
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{001b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn parse_dollar(s: &str) -> Option<f64> {
     let idx = s.find('$')?;
     let rest = &s[idx + 1..];
     let mut end = 0;
     for (i, c) in rest.char_indices() {
-        if c.is_ascii_digit() || c == '.' {
+        if c.is_ascii_digit() || c == '.' || c == ',' {
             end = i + c.len_utf8();
         } else {
             break;
@@ -902,7 +923,8 @@ fn parse_dollar(s: &str) -> Option<f64> {
     if end == 0 {
         return None;
     }
-    rest[..end].parse().ok()
+    let cleaned: String = rest[..end].chars().filter(|c| *c != ',').collect();
+    cleaned.parse().ok()
 }
 
 fn parse_int_with_commas(s: &str) -> Option<u64> {
@@ -1033,5 +1055,108 @@ mod tests {
         assert_eq!(back.pid, 42);
         assert_eq!(back.start_ticks, Some(7));
         assert_eq!(back.command, rec.command);
+    }
+}
+
+#[cfg(test)]
+mod redteam_spend_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn ansi_and_crlf_are_parsed() {
+        let spend = Arc::new(Mutex::new(None));
+        let tokens = Arc::new(Mutex::new(None));
+        let mut awaiting = false;
+        parse_agent_line(
+            "claude",
+            "\x1b[32mEstimated cost: $1.25\x1b[0m\r",
+            &spend,
+            &tokens,
+            &mut awaiting,
+        );
+        assert_eq!(*spend.lock().unwrap(), Some(1.25));
+    }
+
+    #[test]
+    fn repeated_cost_lines_do_not_double_count() {
+        let spend = Arc::new(Mutex::new(None));
+        let tokens = Arc::new(Mutex::new(None));
+        let mut awaiting = false;
+        parse_agent_line(
+            "claude",
+            "Estimated cost: $0.50",
+            &spend,
+            &tokens,
+            &mut awaiting,
+        );
+        parse_agent_line(
+            "claude",
+            "Estimated cost: $0.50",
+            &spend,
+            &tokens,
+            &mut awaiting,
+        );
+        assert_eq!(*spend.lock().unwrap(), Some(0.50));
+    }
+
+    #[test]
+    fn missing_number_does_not_trip() {
+        let spend = Arc::new(Mutex::new(None));
+        let tokens = Arc::new(Mutex::new(None));
+        let mut awaiting = false;
+        parse_agent_line(
+            "claude",
+            "Estimated cost: $",
+            &spend,
+            &tokens,
+            &mut awaiting,
+        );
+        assert_eq!(*spend.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn price_per_million_is_ignored() {
+        let spend = Arc::new(Mutex::new(None));
+        let tokens = Arc::new(Mutex::new(None));
+        let mut awaiting = false;
+        parse_agent_line(
+            "claude",
+            "Price: $3.00 per 1M tokens",
+            &spend,
+            &tokens,
+            &mut awaiting,
+        );
+        assert_eq!(*spend.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn cached_tokens_text_does_not_count() {
+        let spend = Arc::new(Mutex::new(None));
+        let tokens = Arc::new(Mutex::new(None));
+        let mut awaiting = false;
+        parse_agent_line(
+            "codex",
+            "cached 1500 tokens",
+            &spend,
+            &tokens,
+            &mut awaiting,
+        );
+        assert_eq!(*tokens.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn comma_dollars_parse() {
+        let spend = Arc::new(Mutex::new(None));
+        let tokens = Arc::new(Mutex::new(None));
+        let mut awaiting = false;
+        parse_agent_line(
+            "claude",
+            "Estimated cost: $1,234.56",
+            &spend,
+            &tokens,
+            &mut awaiting,
+        );
+        assert_eq!(*spend.lock().unwrap(), Some(1234.56));
     }
 }
