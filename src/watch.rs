@@ -42,9 +42,18 @@ pub fn pid_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
-    if let Some(state) = proc_state(pid) {
-        // A zombie has exited; it must not keep the guard waiting.
-        return state != 'Z' && state != 'X';
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(state) = proc_state(pid) {
+            // A zombie has exited; it must not keep the guard waiting.
+            return state != 'Z' && state != 'X';
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Some(state) = ps_state(pid) {
+            return state != 'Z' && state != 'X';
+        }
     }
     unsafe { kill(pid, 0) == 0 }
 }
@@ -66,6 +75,12 @@ pub fn group_alive(pgid: i32) -> bool {
                 }
             }
             return false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Some(alive) = ps_group_alive(pgid) {
+            return alive;
         }
     }
     unsafe { kill(-pgid, 0) == 0 }
@@ -96,6 +111,50 @@ fn proc_state(pid: i32) -> Option<char> {
 #[cfg(not(target_os = "linux"))]
 fn proc_state(_pid: i32) -> Option<char> {
     None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ps_state(pid: i32) -> Option<char> {
+    let out = Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().chars().next()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ps_group_alive(pgid: i32) -> Option<bool> {
+    let out = Command::new("ps")
+        .args(["-A", "-o", "pgid=,state="])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut alive = false;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let p: i32 = match parts.next().and_then(|v| v.parse().ok()) {
+            Some(v) => v,
+            None => continue,
+        };
+        if p != pgid {
+            continue;
+        }
+        let state = parts.next().unwrap_or("?");
+        if state != "Z" && state != "X" {
+            alive = true;
+        }
+    }
+    Some(alive)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_elapsed(pid: i32) -> Option<u64> {
+    let out = Command::new("ps")
+        .args(["-o", "etimes=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 fn send(pid: i32, sig: i32) {
@@ -349,9 +408,23 @@ pub fn run_alive(rec: &RunRecord) -> bool {
     if !pid_alive(rec.pid) {
         return false;
     }
-    match (proc_start_ticks(rec.pid), rec.start_ticks) {
-        (Some(now), Some(then)) => now == then,
-        _ => true,
+    #[cfg(target_os = "linux")]
+    {
+        match (proc_start_ticks(rec.pid), rec.start_ticks) {
+            (Some(now), Some(then)) => now == then,
+            _ => true,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Detect pid reuse: a reused pid is younger than the run record.
+        if let Some(elapsed) = process_elapsed(rec.pid) {
+            let age = util::now_unix().saturating_sub(rec.started);
+            if elapsed + 2 < age {
+                return false;
+            }
+        }
+        true
     }
 }
 
