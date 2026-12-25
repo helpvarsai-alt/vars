@@ -5,7 +5,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -155,7 +156,9 @@ fn terminate_tree(pid: i32, pgid: i32) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct WatchSpec {
+    pub agent: Option<String>,
     pub cap_dollars: Option<f64>,
+    pub cap_tokens: Option<u64>,
     pub cap_secs: Option<u64>,
     pub cost_log: Option<PathBuf>,
     pub checkpoint_secs: Option<u64>,
@@ -165,6 +168,7 @@ pub struct WatchSpec {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CapHit {
     Spend(f64),
+    Tokens(u64),
     Time(u64),
 }
 
@@ -172,12 +176,19 @@ pub enum CapHit {
 pub fn cap_check(
     spend: Option<f64>,
     cap_dollars: Option<f64>,
+    tokens: Option<u64>,
+    cap_tokens: Option<u64>,
     elapsed_secs: u64,
     cap_secs: Option<u64>,
 ) -> Option<CapHit> {
     if let (Some(spend), Some(cap)) = (spend, cap_dollars) {
         if spend >= cap {
             return Some(CapHit::Spend(spend));
+        }
+    }
+    if let (Some(tokens), Some(cap)) = (tokens, cap_tokens) {
+        if tokens >= cap {
+            return Some(CapHit::Tokens(tokens));
         }
     }
     if let Some(cap) = cap_secs {
@@ -432,10 +443,56 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
     cmd.env("VARS_RUN_ID", &run_id);
     cmd.env("VARS_STATE_DIR", &state.dir);
     cmd.env("VARS_SPEND_FILE", &spend_file);
+    // When an agent is named, capture its output so spend and token counts can
+    // be parsed without a wrapper. Otherwise inherit the streams unchanged.
+    let agent = spec.agent.clone();
+    let spend_shared = Arc::new(Mutex::new(None::<f64>));
+    let tokens_shared = Arc::new(Mutex::new(None::<u64>));
+    if agent.is_some() {
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return err(format!("cannot start {}: {e}", program.to_string_lossy())),
     };
+
+    // Reader threads: copy output through and parse spend/token lines.
+    let mut reader_handles = Vec::new();
+    if let Some(agent_name) = agent.clone() {
+        if let Some(stdout) = child.stdout.take() {
+            let spend = spend_shared.clone();
+            let tokens = tokens_shared.clone();
+            let name = agent_name.clone();
+            reader_handles.push(std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+                let reader = BufReader::new(stdout);
+                let mut out = std::io::stdout();
+                let mut awaiting_tokens = false;
+                for line in reader.lines().flatten() {
+                    let _ = writeln!(out, "{line}");
+                    let _ = out.flush();
+                    parse_agent_line(&name, &line, &spend, &tokens, &mut awaiting_tokens);
+                }
+            }));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let spend = spend_shared.clone();
+            let tokens = tokens_shared.clone();
+            let name = agent_name.clone();
+            reader_handles.push(std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+                let reader = BufReader::new(stderr);
+                let mut errout = std::io::stderr();
+                let mut awaiting_tokens = false;
+                for line in reader.lines().flatten() {
+                    let _ = writeln!(errout, "{line}");
+                    let _ = errout.flush();
+                    parse_agent_line(&name, &line, &spend, &tokens, &mut awaiting_tokens);
+                }
+            }));
+        }
+    }
 
     let pid = child.id() as i32;
     let pgid = pid;
@@ -516,12 +573,24 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
 
         let elapsed = run_started.elapsed().as_secs();
         spend_seen = read_spend(&spend_file).or(spend_seen);
-        if let Some(hit) = cap_check(spend_seen, spec.cap_dollars, elapsed, spec.cap_secs) {
+        // Pick up dollars/tokens parsed from the agent's own output.
+        if let Ok(guard) = spend_shared.lock() {
+            if let Some(v) = *guard {
+                spend_seen = Some(spend_seen.map(|old| old.max(v)).unwrap_or(v));
+            }
+        }
+        let token_seen = tokens_shared.lock().ok().and_then(|g| *g);
+        if let Some(hit) = cap_check(spend_seen, spec.cap_dollars, token_seen, spec.cap_tokens, elapsed, spec.cap_secs) {
             cap_hit = Some(hit);
             match hit {
                 CapHit::Spend(s) => println!(
                     "vars: spend cap hit (${s:.2} of ${:.2}); stopping the process tree",
                     spec.cap_dollars.unwrap_or(0.0)
+                ),
+                CapHit::Tokens(s) => println!(
+                    "vars: token cap hit ({} of {}); stopping the process tree",
+                    s,
+                    spec.cap_tokens.unwrap_or(0)
                 ),
                 CapHit::Time(s) => println!(
                     "vars: time cap hit ({s}s of {}s); stopping the process tree",
@@ -571,6 +640,9 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    for h in reader_handles {
+        let _ = h.join();
+    }
     let elapsed = started.elapsed();
     let end_sig = crate::snapshot::tree_signature(state)?.0;
     if end_sig != last_sig {
@@ -656,6 +728,151 @@ pub fn stop_all(state: &State) -> Result<usize> {
     Ok(stopped)
 }
 
+/// Parse one line of agent output and update shared spend/token state.
+fn parse_agent_line(
+    agent: &str,
+    line: &str,
+    spend: &Arc<Mutex<Option<f64>>>,
+    tokens: &Arc<Mutex<Option<u64>>>,
+    awaiting_tokens: &mut bool,
+) {
+    let lower = line.to_lowercase();
+    // JSON payloads (Claude headless, Codex --json).
+    if line.trim_start().starts_with('{') {
+        if let Some(v) = extract_json_number(line, "total_cost_usd") {
+            set_spend(spend, v);
+        }
+        // Codex turn.completed usage.
+        if lower.contains("turn.completed") || lower.contains("\"usage\"") {
+            let input = extract_json_number(line, "input_tokens").unwrap_or(0.0) as u64;
+            let cached = extract_json_number(line, "cached_input_tokens").unwrap_or(0.0) as u64;
+            let output = extract_json_number(line, "output_tokens").unwrap_or(0.0) as u64;
+            let reasoning = extract_json_number(line, "reasoning_output_tokens").unwrap_or(0.0) as u64;
+            if input + output + cached + reasoning > 0 {
+                set_tokens(tokens, input + cached + output + reasoning);
+            }
+        }
+        // Claude usage counts (best effort).
+        if let Some(v) = extract_json_number(line, "total_input_tokens") {
+            let out = extract_json_number(line, "total_output_tokens").unwrap_or(0.0) as u64;
+            if v + out as f64 > 0.0 {
+                set_tokens(tokens, v as u64 + out);
+            }
+        }
+    }
+
+    if agent == "claude" {
+        for label in ["estimated cost:", "total cost:"] {
+            if let Some(idx) = lower.find(label) {
+                if let Some(v) = parse_dollar(&line[idx..]) {
+                    set_spend(spend, v);
+                }
+            }
+        }
+        // Token counts like "1.2k input, 5.3k output" are compact; skip complex.
+    } else if agent == "codex" {
+        // "tokens used" followed by a number on the next line.
+        if lower.trim() == "tokens used" {
+            *awaiting_tokens = true;
+            return;
+        }
+        if *awaiting_tokens {
+            *awaiting_tokens = false;
+            if let Some(v) = parse_int_with_commas(line.trim()) {
+                set_tokens(tokens, v);
+            }
+        }
+        // "Token usage: total=..." or "Token usage so far: total=..."
+        if lower.contains("token usage") {
+            if let Some(idx) = lower.find("total=") {
+                let rest = &line[idx + "total=".len()..];
+                if let Some(v) = parse_int_prefix(rest) {
+                    set_tokens(tokens, v);
+                }
+            }
+        }
+        // Thread usage billing: ~$0.0123
+        if lower.contains("thread usage") || lower.contains("~$") {
+            if let Some(v) = parse_dollar(line) {
+                set_spend(spend, v);
+            }
+        }
+    }
+}
+
+fn set_spend(shared: &Arc<Mutex<Option<f64>>>, value: f64) {
+    if let Ok(mut g) = shared.lock() {
+        *g = Some(g.map(|old| old.max(value)).unwrap_or(value));
+    }
+}
+
+fn set_tokens(shared: &Arc<Mutex<Option<u64>>>, value: u64) {
+    if let Ok(mut g) = shared.lock() {
+        *g = Some(g.map(|old| old.max(value)).unwrap_or(value));
+    }
+}
+
+fn parse_dollar(s: &str) -> Option<f64> {
+    let idx = s.find('$')?;
+    let rest = &s[idx + 1..];
+    let mut end = 0;
+    for (i, c) in rest.char_indices() {
+        if c.is_ascii_digit() || c == '.' {
+            end = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse().ok()
+}
+
+fn parse_int_with_commas(s: &str) -> Option<u64> {
+    let cleaned: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    cleaned.parse().ok()
+}
+
+fn parse_int_prefix(s: &str) -> Option<u64> {
+    let mut end = 0;
+    for (i, c) in s.char_indices() {
+        if c.is_ascii_digit() || c == ',' {
+            end = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    parse_int_with_commas(&s[..end])
+}
+
+fn extract_json_number(text: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{}\"", key);
+    let idx = text.find(&needle)?;
+    let rest = &text[idx + needle.len()..];
+    // skip colon and spaces
+    let rest = rest.trim_start().trim_start_matches(':').trim_start();
+    // parse number
+    let mut end = 0;
+    for (i, c) in rest.char_indices() {
+        if c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E' || c == '+' {
+            end = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,23 +880,28 @@ mod tests {
 
     #[test]
     fn cap_time_and_spend() {
-        assert_eq!(cap_check(None, None, 10, None), None);
-        assert_eq!(cap_check(Some(0.5), Some(2.0), 999, None), None);
+        assert_eq!(cap_check(None, None, None, None, 10, None), None);
+        assert_eq!(cap_check(Some(0.5), Some(2.0), None, None, 999, None), None);
         assert_eq!(
-            cap_check(Some(2.0), Some(2.0), 0, None),
+            cap_check(Some(2.0), Some(2.0), None, None, 0, None),
             Some(CapHit::Spend(2.0))
         );
         assert_eq!(
-            cap_check(Some(0.1), Some(2.0), 5, Some(5)),
+            cap_check(Some(0.1), Some(2.0), None, None, 5, Some(5)),
             Some(CapHit::Time(5))
         );
         // Spend wins when both trip.
         assert_eq!(
-            cap_check(Some(9.0), Some(2.0), 5, Some(5)),
+            cap_check(Some(9.0), Some(2.0), None, None, 5, Some(5)),
             Some(CapHit::Spend(9.0))
         );
         // No spend source: the cap cannot trip on spend.
-        assert_eq!(cap_check(None, Some(0.01), 0, None), None);
+        assert_eq!(cap_check(None, Some(0.01), None, None, 0, None), None);
+        // Token cap trips.
+        assert_eq!(
+            cap_check(None, None, Some(10), Some(10), 0, None),
+            Some(CapHit::Tokens(10))
+        );
     }
 
     #[test]

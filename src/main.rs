@@ -102,7 +102,9 @@ fn cmd_watch(args: &[OsString]) -> Result<i32> {
 
 fn parse_watch(args: &[OsString]) -> Result<WatchSpec> {
     let mut spec = WatchSpec {
+        agent: None,
         cap_dollars: None,
+        cap_tokens: None,
         cap_secs: None,
         cost_log: None,
         checkpoint_secs: None,
@@ -116,13 +118,33 @@ fn parse_watch(args: &[OsString]) -> Result<WatchSpec> {
             spec.command = args[i + 1..].to_vec();
             break;
         }
-        if text == "--cap" || text == "--time" || text == "--checkpoint" || text == "--cost-log" {
+        if text == "--agent"
+            || text == "--cap"
+            || text == "--cap-tokens"
+            || text == "--time"
+            || text == "--checkpoint"
+            || text == "--cost-log"
+        {
             i += 1;
             let Some(value) = args.get(i) else {
                 return err(format!("{text} needs a value"));
             };
             match text.as_str() {
-                "--cap" => spec.cap_dollars = Some(parse_money(value, "--cap")?),
+                "--agent" => {
+                    let v = value.to_string_lossy().to_string();
+                    if v != "claude" && v != "codex" {
+                        return err(format!("--agent must be claude or codex, got '{v}'"));
+                    }
+                    spec.agent = Some(v);
+                }
+                "--cap" => {
+                    if spec.agent.as_deref() == Some("codex") {
+                        spec.cap_tokens = Some(parse_number(value, "--cap")?);
+                    } else {
+                        spec.cap_dollars = Some(parse_money(value, "--cap")?);
+                    }
+                }
+                "--cap-tokens" => spec.cap_tokens = Some(parse_number(value, "--cap-tokens")?),
                 "--time" => spec.cap_secs = Some(parse_number(value, "--time")?),
                 "--checkpoint" => spec.checkpoint_secs = Some(parse_number(value, "--checkpoint")?),
                 _ => spec.cost_log = Some(PathBuf::from(value)),
@@ -342,7 +364,7 @@ fn print_help() {
     println!();
     println!("USAGE");
     println!("  vars init");
-    println!("  vars watch [--cap DOLLARS] [--time SECS] [--cost-log FILE] [--checkpoint SECS] -- COMMAND [ARGS...]");
+    println!("  vars watch [--agent claude|codex] [--cap N] [--cap-tokens N] [--time SECS] [--cost-log FILE] [--checkpoint SECS] -- COMMAND [ARGS...]");
     println!("  vars snapshots");
     println!("  vars undo [SNAPSHOT]");
     println!("  vars stop");
