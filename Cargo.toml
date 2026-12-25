@@ -1,0 +1,28 @@
+[package]
+name = "vars-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "MIT"
+description = "Local guard for AI coding agents: snapshot, cap, undo and scrub. One binary, no accounts, no network."
+repository = "https://github.com/helpvarsai-alt/vars"
+readme = "README.md"
+keywords = ["snapshot", "undo", "agents", "backup", "cli"]
+categories = ["command-line-utilities", "filesystem"]
+
+[[bin]]
+name = "vars"
+path = "src/main.rs"
+
+[lib]
+name = "vars"
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
