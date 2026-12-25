@@ -69,6 +69,11 @@ pub fn create(state: &State, reason: &str) -> Result<Manifest> {
         cfg.warn_total_bytes,
         &ids,
     )?;
+    // For incremental snapshots, reuse unchanged files from the previous one.
+    let previous_manifest = latest
+        .as_ref()
+        .and_then(|id| crate::manifest::Manifest::load(&state.snapshots_dir().join(id)).ok());
+    let previous_dir = latest.as_ref().map(|id| state.snapshots_dir().join(id));
     let now = util::now_unix();
     let id = unique_id(&state.snapshots_dir(), now, reason);
     let partial = state.tmp_dir().join(format!("{id}.partial"));
@@ -184,9 +189,41 @@ pub fn create(state: &State, reason: &str) -> Result<Manifest> {
                     });
                     continue;
                 }
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
                 let dst = partial.join("files").join(util::bytes_to_path(&rel));
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
+                }
+                // Reuse an unchanged file from the previous snapshot by hardlink.
+                if mtime != 0 {
+                    if let Some(prev) = &previous_manifest {
+                        if let Some(pe) = prev.find(&rel) {
+                            if pe.size == meta.len() && pe.mtime == mtime {
+                                let prev_blob = previous_dir
+                                    .as_ref()
+                                    .unwrap()
+                                    .join("files")
+                                    .join(util::bytes_to_path(&rel));
+                                if fs::hard_link(&prev_blob, &dst).is_ok() {
+                                    m.bytes += pe.size;
+                                    m.files += 1;
+                                    m.entries.push(Entry {
+                                        rel,
+                                        sha256: pe.sha256.clone(),
+                                        size: pe.size,
+                                        mode: mode_of(&meta),
+                                        mtime,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                 }
                 match util::copy_and_hash(&state.path_for(&rel), &dst) {
                     Ok((sha, size)) => {
@@ -197,6 +234,7 @@ pub fn create(state: &State, reason: &str) -> Result<Manifest> {
                             sha256: sha,
                             size,
                             mode: mode_of(&meta),
+                            mtime,
                         });
                     }
                     Err(e) => {

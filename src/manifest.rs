@@ -16,6 +16,8 @@ pub struct Entry {
     pub sha256: String,
     pub size: u64,
     pub mode: u32,
+    /// Modification time in seconds since the Unix epoch, when known.
+    pub mtime: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,11 +68,12 @@ impl Manifest {
         out.push_str(&format!("bytes\t{}\n", self.bytes));
         for e in &self.entries {
             out.push_str(&format!(
-                "f\t{}\t{}\t{:o}\t{}\n",
+                "f\t{}\t{}\t{:o}\t{}\t{}\n",
                 e.sha256,
                 e.size,
                 e.mode,
-                util::escape(&e.rel)
+                util::escape(&e.rel),
+                e.mtime
             ));
         }
         for s in &self.skipped {
@@ -117,11 +120,13 @@ impl Manifest {
                     let mode =
                         u32::from_str_radix(parts.next().unwrap_or("644"), 8).unwrap_or(0o644);
                     let rel = util::unescape(parts.next().unwrap_or_default());
+                    let mtime = parts.next().unwrap_or("0").parse().unwrap_or(0);
                     m.entries.push(Entry {
                         rel,
                         sha256: sha,
                         size,
                         mode,
+                        mtime,
                     });
                 }
                 "s" => {
@@ -181,6 +186,7 @@ mod tests {
             sha256: "ab".to_string(),
             size: 3,
             mode: 0o600,
+            mtime: 0,
         });
         m.skipped.push(Skipped {
             rel: b".env".to_vec(),
