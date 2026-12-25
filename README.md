@@ -1,13 +1,10 @@
 # vars
 
-Local safety guard for AI coding agents: snapshot, spend-cap, undo, and scrub. One static Rust binary (~1.7 MB). Zero dependencies. Zero accounts. Zero network.
+Local safety guard for AI coding agents: snapshot, spend-cap, undo, and scrub. One static Rust binary (~1.6 MB). Zero dependencies. Zero accounts. Zero network.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-blue)]()
-[![Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)]()
-
-![vars demo](docs/demo.gif)
-<!-- Vars: record ./demo.sh as a GIF and save it to docs/demo.gif -->
+![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-blue)
+![Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)
 
 ```
 vars watch --cap 2.00 -- claude
@@ -238,7 +235,7 @@ Snapshot ids look like `20261225T055132Z-watch-start`. `.vars/` is gitignored.
 All numbers below come from this repository's tests on a 2 vCPU, 4 GB RAM VM
 (Ubuntu 24.04, rustc 1.101.0, release build). They are not estimates.
 
-**Headline: 20,000 files (81.9 MB) restored in 9.78 s with 16,116 KiB (15.7 MiB) peak RSS.**
+**Headline: 20,000 files (81.9 MB) restored in 8.81 s with 17,936 KiB (17.5 MiB) peak RSS.**
 
 | What | Files | Data | Result |
 |---|---|---|---|
@@ -246,7 +243,6 @@ All numbers below come from this repository's tests on a 2 vCPU, 4 GB RAM VM
 | Big folder benchmark (`tests/bench.rs`) | 20,000 | 81.9 MB | snapshot 5.25 s, restore 8.81 s |
 | Benchmark throughput | 20,000 | 81.9 MB | 2,270 files/s restore |
 | Benchmark peak memory | 20,000 | 81.9 MB | 17,936 KiB (17.5 MiB) RSS |
-| Second snapshot, unchanged tree | 20,000 | 81.9 MB | 5.45 s (first run 7.32 s) |
 | Demo (`demo.sh`) | 203 | 1.8 KiB | 1 file left after the fake agent, 203 after undo, undo 0.09 s (0.07 s on an earlier run) |
 | Binary, Linux x86_64, static-pie | | | 1,687,168 bytes, no runtime library deps |
 
