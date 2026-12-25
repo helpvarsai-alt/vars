@@ -487,12 +487,12 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
     let mut cap_hit: Option<CapHit> = None;
     let mut interrupted = false;
     let mut spend_seen: Option<f64> = None;
-    let status: ExitStatus;
+    let status: Option<ExitStatus>;
 
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
-                status = st;
+                status = Some(st);
                 break;
             }
             Ok(None) => {}
@@ -508,10 +508,9 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
                 "vars: interrupt received; process tree {}",
                 if clean { "stopped" } else { "may still run" }
             );
-            status = match child.wait() {
-                Ok(s) => s,
-                Err(e) => return Err(Error::Io(e)),
-            };
+            // The tree may already have been reaped by terminate_tree; ignore
+            // that here so a successful stop is not reported as an error.
+            status = child.wait().ok();
             break;
         }
 
@@ -534,10 +533,7 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
                 "vars: process tree {}",
                 if clean { "stopped" } else { "may still run" }
             );
-            status = match child.wait() {
-                Ok(s) => s,
-                Err(e) => return Err(Error::Io(e)),
-            };
+            status = child.wait().ok();
             break;
         }
 
@@ -597,7 +593,7 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
         println!("vars: pruned old snapshot {id} (total cap)");
     }
 
-    let code = status.code().unwrap_or(1);
+    let code = status.as_ref().and_then(|s| s.code()).unwrap_or(1);
     let state_word = if cap_hit.is_some() {
         "capped"
     } else if interrupted {
