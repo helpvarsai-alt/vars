@@ -120,32 +120,41 @@ Exit code 124 means a cap stopped the run. 130 means an interrupt.
 **Spend source.** vars does not read your agent's billing. It reads a dollar
 amount from a local file: `--cost-log FILE`, `$VARS_COST_LOG`, or the default
 `$VARS_SPEND_FILE` that vars passes to the child (under `.vars/tmp/`). The file
-holds one running total, for example `1.25` or `spend 1.25`. The last number in
-the file is used. If nothing writes that file, `--cap` cannot trip, and vars
-says so at start. The time cap always works.
+holds one running total, for example `1.25` or `spend 1.25`. Only a bare number,
+or a number on a line that names `cost`, `spend`, `total`, `usd` or `$`, counts;
+clock values such as `elapsed 3600` and timestamps are ignored. vars never
+deletes or edits a cost file you name. If nothing writes the file, `--cap`
+cannot trip, and vars says so at start. The time cap always works.
 
 ### `vars undo`
 
 Restores every file from the chosen snapshot (default: the latest), without
 following symlinks and without writing outside the watched root. If a current
 file was changed, it is copied into `.vars/backups/<time>-pre-undo/` before the
-write. Files created after the snapshot are left in place. The command prints
-the number of files restored, the bytes, the seconds it took, the backup path
-and the checksum result.
+write. Files created after the snapshot are left in place. Restores never write
+into `.vars/` or `.git/`, and setuid, setgid and sticky bits are dropped. The
+command prints the number of files restored, the bytes, the seconds it took,
+the backup path and the checksum result.
+
+One `vars` command writes at a time. A second `vars undo` or `vars scrub` stops
+with a clear message while another holds `.vars/lock`.
 
 ### `vars stop`
 
 Reads the run records under `.vars/runs/` and stops each live process tree with
 SIGTERM, then SIGKILL after 2 seconds. On Linux it checks the process start time
-so a reused pid is not killed by mistake. Records for dead runs are removed.
+so a reused pid is not killed by mistake. Records for dead runs are removed. If
+a tree does not stop, its record is kept so you can run `vars stop` again.
 
 ### `vars scrub`
 
 Collects exact secret values from secret-pattern files in the repo (and from
-`--secret-file`), then replaces those values in the given log. Values shorter
-than `min_secret_len` (default 8) are ignored. The file is rewritten through a
-temp file and the original is kept as `FILE.vars-backup-<time>`. Values are
-never printed.
+`--secret-file`), then replaces those values in the given log. `KEY=value` and
+`KEY: value` lines are read, and key files such as `id_rsa` and `*.pem` also
+contribute their body lines. Values shorter than `min_secret_len` (default 8)
+are ignored. The file is rewritten through a temp file and the original is kept
+under `.vars/backups/scrub/`, so the backup is never snapshotted or committed.
+Values are never printed.
 
 ### `vars status`
 
@@ -172,12 +181,12 @@ All numbers below come from this repository's tests on a 2 vCPU, 4 GB RAM VM
 
 | What | Files | Data | Result |
 |---|---|---|---|
-| 14k restore test (`tests/restore_14k.rs`) | 14,000 | 3.7 MiB | snapshot 7.21 s, undo 4.99 s |
-| Big folder benchmark (`tests/bench.rs`) | 20,000 | 81.9 MB | snapshot 5.05 s, restore 8.96 s |
-| Benchmark throughput | 20,000 | 81.9 MB | 2,233 files/s restore |
-| Benchmark peak memory | 20,000 | 81.9 MB | 17,000 KiB (16.6 MiB) RSS |
-| Demo (`demo.sh`) | 203 | 1.8 KiB | 1 file left after the fake agent, 203 after undo, undo 0.07 s (0.11 s on an earlier run) |
-| Binary, Linux x86_64, `+crt-static` | | | 1,493,376 bytes, static-pie, no runtime library deps |
+| 14k restore test (`tests/restore_14k.rs`) | 14,000 | 3.7 MiB | snapshot 7.55 s, undo 4.70 s |
+| Big folder benchmark (`tests/bench.rs`) | 20,000 | 81.9 MB | snapshot 4.92 s, restore 8.00 s |
+| Benchmark throughput | 20,000 | 81.9 MB | 2,499 files/s restore |
+| Benchmark peak memory | 20,000 | 81.9 MB | 16,484 KiB (16.1 MiB) RSS |
+| Demo (`demo.sh`) | 203 | 1.8 KiB | 1 file left after the fake agent, 203 after undo, undo 0.09 s (0.07 s on an earlier run) |
+| Binary, Linux x86_64, `+crt-static` | | | 1,509,728 bytes, static-pie, no runtime library deps |
 
 Reproduce:
 
@@ -193,11 +202,15 @@ cargo test --release --test bench -- --ignored --nocapture
 cargo test
 ```
 
-- Unit tests: path safety (no writes outside the root, no symlink following),
-  the secret list, redaction, cap logic, pruning, hashing, config, manifests.
-- CLI tests on temp folders: init, watch, undo, pre-restore backup, a manifest
-  entry that points outside the root, time cap process-tree kill (foreground and
-  background loops must stop), `vars stop`, scrub.
+- 47 unit tests: path safety (no writes outside the root, no symlink
+  following), protected `.vars`/`.git` paths, the secret list, redaction,
+  cap logic, spend parsing, pruning order, hashing, config, manifests, lock.
+- 15 CLI tests on temp folders: init, watch, undo, pre-restore backup, a
+  manifest entry that points outside the root, a corrupt manifest, time cap
+  process-tree kill (foreground and background loops must stop), the cap clock
+  starting at agent start, a cost file that must survive and trip the cap,
+  `vars stop`, a failed checkpoint, scrub and its backup location, extra
+  arguments.
 - Integration test: create 14,000 files, delete the whole tree, `vars undo`,
   then check every file's content and SHA-256.
 - Benchmark: 20,000 files of 4 KiB, measured snapshot time, restore time and
@@ -224,6 +237,22 @@ cargo test
   skipped and named.
 - **Not tested with a live Claude Code or Codex run.** No agent was installed on
   the machine that built this.
+- **Cost files are read strictly.** A cost file line counts only when it is a
+  bare number or names `cost`, `spend`, `total`, `usd` or `$`. A line like
+  `elapsed 3600` is ignored on purpose.
+- **Hard links bypass the secret name list.** A hard link with a normal name to
+  a secret file is copied as a normal file.
+- **Multiline and non-UTF-8 secrets are not parsed by `scrub`.** The redaction
+  list comes from `KEY=value` lines and from body lines of key files.
+- **A checkpoint can catch a file in the middle of a write.** The copy is
+  self-consistent, but it may mix two versions of that file.
+- **Pruning happens before a new snapshot is written.** When the total is over
+  the limit, old snapshots go first, even if the new snapshot then fails.
+- **On macOS, pid reuse is not checked.** Linux compares the process start time;
+  macOS falls back to the process group. A zombie can also make `vars` wait 2 s
+  and print "may still run" after a kill.
+- **A hard kill of `vars` leaves a run record and a temp folder.** The agent
+  keeps running by design and `vars stop` can still find it.
 - **Linux and macOS only.**
 
 ## Config
