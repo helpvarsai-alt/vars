@@ -176,8 +176,8 @@ All numbers below come from this repository's tests on a 2 vCPU, 4 GB RAM VM
 | Big folder benchmark (`tests/bench.rs`) | 20,000 | 81.9 MB | snapshot 5.05 s, restore 8.96 s |
 | Benchmark throughput | 20,000 | 81.9 MB | 2,233 files/s restore |
 | Benchmark peak memory | 20,000 | 81.9 MB | 17,000 KiB (16.6 MiB) RSS |
-| Demo (`demo.sh`) | 203 | 1.8 KiB | 1 file left after the fake agent, 203 after undo, undo 0.11 s |
-| Binary, Linux x86_64, `+crt-static` | | | 1,493,760 bytes, static-pie, no runtime library deps |
+| Demo (`demo.sh`) | 203 | 1.8 KiB | 1 file left after the fake agent, 203 after undo, undo 0.07 s (0.11 s on an earlier run) |
+| Binary, Linux x86_64, `+crt-static` | | | 1,493,376 bytes, static-pie, no runtime library deps |
 
 Reproduce:
 
