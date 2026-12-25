@@ -109,11 +109,6 @@ fn proc_state(pid: i32) -> Option<char> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn proc_state(_pid: i32) -> Option<char> {
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
 fn ps_state(pid: i32) -> Option<char> {
     let out = Command::new("ps")
         .args(["-o", "state=", "-p", &pid.to_string()])
