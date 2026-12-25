@@ -172,17 +172,57 @@ pub fn read_spend(path: &Path) -> Option<f64> {
     } else {
         &bytes[..]
     };
-    let text = String::from_utf8_lossy(slice);
+    parse_spend_text(&String::from_utf8_lossy(slice))
+}
+
+/// A cost file holds a running dollar total. Only a bare number, or a number
+/// on a line that names `cost`, `spend`, `total`, `usd` or `$`, is used. This
+/// keeps timestamps and clock values out of the spend number.
+pub fn parse_spend_text(text: &str) -> Option<f64> {
     let mut last = None;
-    for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
-        if token.is_empty() || token == "." {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
             continue;
         }
-        if let Ok(v) = token.parse::<f64>() {
-            last = Some(v);
+        if let Ok(v) = line.parse::<f64>() {
+            if v.is_finite() {
+                last = Some(v);
+            }
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let marked = lower.starts_with('$')
+            || lower.contains("cost")
+            || lower.contains("spend")
+            || lower.contains("total")
+            || lower.contains("usd");
+        if !marked {
+            continue;
+        }
+        for token in line.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+            if token.is_empty() || token == "." {
+                continue;
+            }
+            if let Ok(v) = token.parse::<f64>() {
+                if v.is_finite() {
+                    last = Some(v);
+                }
+            }
         }
     }
     last
+}
+
+/// Removes the run record when the guard is dropped, including on errors.
+struct RunRecordFile {
+    path: PathBuf,
+}
+
+impl Drop for RunRecordFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// A command started by `vars watch` and recorded under `.vars/runs`.
@@ -296,7 +336,11 @@ fn proc_start_ticks(_pid: i32) -> Option<u64> {
 }
 
 fn unique_run_id(state: &State) -> String {
-    let base = format!("run-{}", util::stamp(util::now_unix()));
+    let base = format!(
+        "run-{}-{}",
+        util::stamp(util::now_unix()),
+        std::process::id()
+    );
     let mut candidate = base.clone();
     let mut n = 2;
     while state.runs_dir().join(format!("{candidate}.run")).exists() {
@@ -345,12 +389,17 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
     print_skips(&start);
 
     let run_id = unique_run_id(state);
-    let spend_file = spec
+    let explicit_cost = spec
         .cost_log
         .clone()
-        .or_else(|| std::env::var_os("VARS_COST_LOG").map(PathBuf::from))
+        .or_else(|| std::env::var_os("VARS_COST_LOG").map(PathBuf::from));
+    let spend_file = explicit_cost
+        .clone()
         .unwrap_or_else(|| state.tmp_dir().join(format!("{run_id}.spend")));
-    let _ = fs::remove_file(&spend_file);
+    // Never delete a cost file the user pointed us at.
+    if explicit_cost.is_none() {
+        let _ = fs::remove_file(&spend_file);
+    }
 
     let program = &spec.command[0];
     let mut cmd = Command::new(program);
@@ -366,6 +415,9 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
 
     let pid = child.id() as i32;
     let pgid = pid;
+    // The time cap counts from the moment the agent starts, not from the
+    // snapshot that protected the tree before it.
+    let run_started = Instant::now();
     let record = RunRecord {
         id: run_id.clone(),
         pid,
@@ -382,15 +434,22 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
     };
     let record_path = state.runs_dir().join(format!("{run_id}.run"));
     fs::write(&record_path, record.render())?;
+    let _record_guard = RunRecordFile {
+        path: record_path.clone(),
+    };
 
-    if spec.cap_dollars.is_some()
-        && spec.cost_log.is_none()
-        && std::env::var_os("VARS_COST_LOG").is_none()
-    {
-        println!(
-            "vars: spend cap reads {}; nothing updates it unless your wrapper writes dollars there",
-            spend_file.display()
-        );
+    if spec.cap_dollars.is_some() {
+        if explicit_cost.is_none() {
+            println!(
+                "vars: spend cap reads {}; nothing updates it unless your wrapper writes dollars there",
+                spend_file.display()
+            );
+        } else if !spend_file.exists() {
+            println!(
+                "vars: cost file {} does not exist; the spend cap cannot trip until it does",
+                spend_file.display()
+            );
+        }
     }
     println!("vars watch: run {run_id} pid {pid} (Ctrl-C stops the tree)");
 
@@ -398,7 +457,7 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
         .checkpoint_secs
         .unwrap_or(state.config.checkpoint_secs)
         .max(1);
-    let mut last_checkpoint = Instant::now();
+    let mut last_checkpoint = run_started;
     let mut last_sig = start_sig.clone();
     let mut created = vec![start.id.clone()];
     let mut cap_hit: Option<CapHit> = None;
@@ -415,7 +474,6 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
             Ok(None) => {}
             Err(e) => {
                 let _ = terminate_tree(pid, pgid);
-                let _ = fs::remove_file(&record_path);
                 return Err(Error::Io(e));
             }
         }
@@ -428,15 +486,12 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
             );
             status = match child.wait() {
                 Ok(s) => s,
-                Err(e) => {
-                    let _ = fs::remove_file(&record_path);
-                    return Err(Error::Io(e));
-                }
+                Err(e) => return Err(Error::Io(e)),
             };
             break;
         }
 
-        let elapsed = started.elapsed().as_secs();
+        let elapsed = run_started.elapsed().as_secs();
         spend_seen = read_spend(&spend_file).or(spend_seen);
         if let Some(hit) = cap_check(spend_seen, spec.cap_dollars, elapsed, spec.cap_secs) {
             cap_hit = Some(hit);
@@ -457,29 +512,45 @@ pub fn run(state: &State, spec: &WatchSpec) -> Result<i32> {
             );
             status = match child.wait() {
                 Ok(s) => s,
-                Err(e) => {
-                    let _ = fs::remove_file(&record_path);
-                    return Err(Error::Io(e));
-                }
+                Err(e) => return Err(Error::Io(e)),
             };
             break;
         }
 
         if last_checkpoint.elapsed().as_secs() >= checkpoint_secs {
             last_checkpoint = Instant::now();
-            let sig = crate::snapshot::tree_signature(state)?.0;
-            if sig != last_sig {
-                let snap = crate::snapshot::create(state, "watch-step")?;
-                println!("vars watch: checkpoint {} ({} files)", snap.id, snap.files);
-                created.push(snap.id.clone());
-                last_sig = sig;
+            let current_sig = crate::snapshot::tree_signature(state)
+                .ok()
+                .map(|(sig, _, _)| sig);
+            let changed = match &current_sig {
+                Some(sig) => sig != &last_sig,
+                None => true,
+            };
+            if changed {
+                match crate::snapshot::create(state, "watch-step") {
+                    Ok(snap) => {
+                        println!("vars watch: checkpoint {} ({} files)", snap.id, snap.files);
+                        created.push(snap.id.clone());
+                        if let Some(sig) = current_sig {
+                            last_sig = sig;
+                        }
+                    }
+                    Err(e) => {
+                        // Never leave the agent running without a guard.
+                        let clean = terminate_tree(pid, pgid);
+                        let _ = child.wait();
+                        return Err(Error::Msg(format!(
+                            "checkpoint snapshot failed, run stopped ({e}); process tree {}",
+                            if clean { "stopped" } else { "may still run" }
+                        )));
+                    }
+                }
             }
         }
 
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    let _ = fs::remove_file(&record_path);
     let elapsed = started.elapsed();
     let end_sig = crate::snapshot::tree_signature(state)?.0;
     if end_sig != last_sig {
@@ -552,10 +623,15 @@ pub fn stop_all(state: &State) -> Result<usize> {
                 }
             );
             stopped += 1;
+            if clean {
+                let _ = fs::remove_file(&path);
+            } else {
+                println!("vars: kept {} so you can retry `vars stop`", rec.id);
+            }
         } else {
             println!("vars: {} is not alive; removed stale record", rec.id);
+            let _ = fs::remove_file(&path);
         }
-        let _ = fs::remove_file(path);
     }
     Ok(stopped)
 }
@@ -604,6 +680,23 @@ mod tests {
         f.flush().unwrap();
         assert_eq!(read_spend(&path), Some(1.40));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn spend_parser_ignores_clocks_and_plain_prose() {
+        assert_eq!(parse_spend_text(""), None);
+        assert_eq!(parse_spend_text("elapsed 3600\n"), None);
+        assert_eq!(parse_spend_text("2026-12-25 10:00:00\n"), None);
+        assert_eq!(parse_spend_text("started\n"), None);
+        assert_eq!(parse_spend_text("0.10\n"), Some(0.10));
+        assert_eq!(parse_spend_text("$1.40\n"), Some(1.40));
+        assert_eq!(parse_spend_text("spend 0.85\n"), Some(0.85));
+        assert_eq!(parse_spend_text("total=2.50\n"), Some(2.50));
+        // The last marked total wins, and a clock line in between is ignored.
+        assert_eq!(
+            parse_spend_text("cost 0.20\n2026-12-25 10:00:00\ncost 0.35\n"),
+            Some(0.35)
+        );
     }
 
     #[test]
