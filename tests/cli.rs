@@ -317,15 +317,155 @@ fn scrub_redacts_values_from_secret_files() {
         scrubbed,
         "start\ncalling with [redacted]\nretry [redacted]\nend\n"
     );
-    let backups: Vec<_> = fs::read_dir(&dir)
+    // The backup lives in the gitignored state folder, not beside the log.
+    let beside: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().contains("vars-backup"))
+        .collect();
+    assert!(
+        beside.is_empty(),
+        "a secret backup was left in the work tree"
+    );
+    let backups: Vec<_> = fs::read_dir(dir.join(".vars/backups/scrub"))
+        .unwrap()
+        .flatten()
         .collect();
     assert_eq!(backups.len(), 1);
     assert!(fs::read_to_string(backups[0].path())
         .unwrap()
         .contains("topsecretvalue123"));
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn scrub_backup_is_not_snapshotted() {
+    let dir = temp("scrubkeep");
+    assert!(run(&dir, &["init"]).status.success());
+    fs::write(dir.join(".env"), "TOKEN=topsecretvalue123\n").unwrap();
+    fs::write(dir.join("agent.log"), "topsecretvalue123\n").unwrap();
+    assert!(run(&dir, &["scrub", "agent.log"]).status.success());
+    assert!(run(&dir, &["watch", "--", "true"]).status.success());
+
+    let mut found = false;
+    let mut stack = vec![dir.join(".vars/snapshots")];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if fs::read(&p)
+                .map(|b| b.windows(17).any(|w| w == b"topsecretvalue123"))
+                .unwrap_or(false)
+            {
+                found = true;
+            }
+        }
+    }
+    assert!(!found, "the scrub backup was copied into a snapshot");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn cost_log_survives_and_the_spend_cap_trips() {
+    let dir = temp("cost");
+    assert!(run(&dir, &["init"]).status.success());
+    fs::write(dir.join("cost.txt"), "cost 5.00\n").unwrap();
+    let started = Instant::now();
+    let out = run(
+        &dir,
+        &[
+            "watch",
+            "--cap",
+            "2",
+            "--cost-log",
+            "cost.txt",
+            "--",
+            "sh",
+            "-c",
+            "sleep 10",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(124), "{}", stdout(&out));
+    assert!(stdout(&out).contains("spend cap hit"), "{}", stdout(&out));
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(
+        fs::read_to_string(dir.join("cost.txt")).unwrap(),
+        "cost 5.00\n",
+        "watch deleted or changed the user's cost file"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn time_cap_starts_when_the_agent_starts() {
+    let dir = temp("capslow");
+    write_agent(&dir);
+    assert!(run(&dir, &["init"]).status.success());
+    // A big tree makes the start snapshot slower than the cap.
+    for d in 0..80 {
+        let sub = dir.join("tree").join(format!("d{d:03}"));
+        fs::create_dir_all(&sub).unwrap();
+        for f in 0..100 {
+            fs::write(sub.join(format!("f{f:03}.txt")), "x".repeat(64)).unwrap();
+        }
+    }
+    let out = run(&dir, &["watch", "--time", "2", "--", "./agent.sh"]);
+    assert_eq!(out.status.code(), Some(124), "{}", stdout(&out));
+    let ticks = fs::read_to_string(dir.join("fg-ticks.txt"))
+        .unwrap()
+        .lines()
+        .count();
+    assert!(
+        ticks >= 8,
+        "agent ran only {ticks} ticks; the cap counted the snapshot time"
+    );
+    assert_ticks_stopped(&dir);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn corrupted_manifest_never_panics() {
+    let dir = temp("panic");
+    fs::write(dir.join("a.txt"), "a\n").unwrap();
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["watch", "--", "true"]).status.success());
+    let id = snapshot_ids(&dir)[0].clone();
+    let manifest = dir.join(".vars/snapshots").join(&id).join("manifest.v1");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("s\tsymlink (not followed)\t%€broken\n");
+    fs::write(&manifest, text).unwrap();
+
+    let out = run(&dir, &["snapshots"]);
+    assert!(
+        out.status.success(),
+        "snapshots failed: {:?} {}",
+        out.status,
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("panicked"));
+    let out = run(&dir, &["undo", &id]);
+    assert!(!stderr(&out).contains("panicked"), "{}", stderr(&out));
+    assert!(out.status.code().is_some());
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn corrupt_snapshot_is_reported() {
+    let dir = temp("corrupt");
+    fs::write(dir.join("a.txt"), "a\n").unwrap();
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["watch", "--", "true"]).status.success());
+    let id = snapshot_ids(&dir)[0].clone();
+    fs::write(
+        dir.join(".vars/snapshots").join(&id).join("manifest.v1"),
+        "garbage\n",
+    )
+    .unwrap();
+    let out = run(&dir, &["snapshots"]);
+    assert!(out.status.success());
+    assert!(stderr(&out).contains("unreadable"), "{}", stderr(&out));
+    assert!(stderr(&out).contains(&id));
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -349,5 +489,83 @@ fn snapshots_and_status_report_real_numbers() {
     assert!(text.contains("last       "), "{text}");
     assert!(text.contains("runs       0 recorded, 0 alive"), "{text}");
     assert!(text.contains("snapshots  2"), "{text}");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn extra_arguments_are_rejected() {
+    let dir = temp("args");
+    assert!(run(&dir, &["init"]).status.success());
+    for command in ["init", "snapshots", "status", "stop"] {
+        let out = run(&dir, &[command, "extra"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{command} accepted an extra arg"
+        );
+        assert!(
+            stderr(&out).contains("takes no arguments"),
+            "{command}: {}",
+            stderr(&out)
+        );
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn failed_checkpoint_stops_the_agent_and_drops_the_record() {
+    let dir = temp("checkpoint");
+    assert!(run(&dir, &["init"]).status.success());
+    fs::write(
+        dir.join("agent.sh"),
+        "#!/bin/sh\nsh -c 'while true; do echo bg >> bg-ticks.txt; sleep 0.1; done' &\nsleep 0.3\necho changed >> changed.txt\nwhile true; do echo fg >> fg-ticks.txt; sleep 0.1; done\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.join("agent.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let child = Command::new(bin())
+        .current_dir(&dir)
+        .args(["watch", "--checkpoint", "1", "--", "./agent.sh"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !dir.join("changed.txt").is_file() {
+        assert!(Instant::now() < deadline, "the agent never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let snaps = dir.join(".vars/snapshots");
+        let mut perms = fs::metadata(&snaps).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&snaps, perms).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let snaps = dir.join(".vars/snapshots");
+        let mut perms = fs::metadata(&snaps).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&snaps, perms).unwrap();
+    }
+    let err = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        // The checkpoint did not fail here (for example when running as root).
+        eprintln!("skipped: checkpoint could not be made to fail");
+        fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    assert!(err.contains("checkpoint snapshot failed"), "{err}");
+    assert_eq!(
+        fs::read_dir(dir.join(".vars/runs")).unwrap().count(),
+        0,
+        "the run record stayed after a stopped run"
+    );
+    assert_ticks_stopped(&dir);
     fs::remove_dir_all(&dir).ok();
 }
